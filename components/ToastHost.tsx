@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Animated, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { colors, radius } from '../lib/theme';
+import { colors, radius, createThemedStyles } from '../lib/theme';
 import { subscribeToasts, type ToastKind, type ToastPayload } from '../lib/toast';
+import { useTheme } from '../lib/ThemeContext';
 
 const ICONS: Record<ToastKind, keyof typeof Ionicons.glyphMap> = {
   success: 'checkmark-circle',
@@ -12,6 +13,7 @@ const ICONS: Record<ToastKind, keyof typeof Ionicons.glyphMap> = {
 };
 
 export function ToastHost() {
+  useTheme();
   const insets = useSafeAreaInsets();
   const [toast, setToast] = useState<ToastPayload | null>(null);
   const anim = useRef(new Animated.Value(0)).current;
@@ -53,10 +55,10 @@ export function ToastHost() {
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   wrap: { position: 'absolute', left: 12, right: 12, zIndex: 9999, alignItems: 'center' },
   toast: { flexDirection: 'row', alignItems: 'center', gap: 10, width: '100%', maxWidth: 520, paddingHorizontal: 12, paddingVertical: 10, borderRadius: radius.md, borderWidth: 1, shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 12, shadowOffset: { width: 0, height: 6 }, elevation: 8 },
   textWrap: { flex: 1, gap: 2 },
   title: { fontSize: 13, fontWeight: '800' },
   message: { fontSize: 13, lineHeight: 18, color: colors.text },
-});
+}));

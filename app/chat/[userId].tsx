@@ -21,12 +21,19 @@ import * as ImagePicker from 'expo-image-picker';
 import type { StyleProp, TextInputInstance, TextStyle } from 'react-native';
 
 import { encodeEnvelope, parseMessageContent, type ReplyPreview } from '../../lib/messageContent';
-import { readChatPrefs, saveChatPrefs } from '../../lib/chatPrefs';
+import { blockPeer, fetchMyBlockedIds, isBlockedBetween, unblockPeer } from '../../lib/blocks';
+import { clearChatForPeer, readChatPrefs, saveChatPrefs } from '../../lib/chatPrefs';
 import { showToast } from '../../lib/toast';
 import { showAlert, confirmAction } from '../../lib/alert';
 import { useCall } from '../../lib/CallContext';
 import type { CallKind } from '../../lib/calls';
 import { Avatar } from '../../components/Avatar';
+import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
+import { ProfilePhotoModal } from '../../components/ProfilePhotoModal';
+import { setActiveNativeChat } from '../../lib/nativeNotifications';
+import { enqueueOutbox, getOutboxEntries, isNetworkError, outboxEntryToMessage, removeOutboxEntry, updateOutboxEntry, type OutboxEntry } from '../../lib/outbox';
+import { visibleAvatarUri } from '../../lib/privacy';
+import { withProfileSource } from '../../lib/profiles';
 import { MessageBubble, type MediaSize, type MessageAnchor } from '../../components/MessageBubble';
 import { ReactionBar, ReactionDetailsModal } from '../../components/ReactionBar';
 import {
@@ -34,6 +41,7 @@ import {
   canEditMessage,
   deleteMessageForEveryone,
   editMessage,
+  markMessagesDelivered,
   markMessagesRead,
   toggleMessageReaction,
   toggleReactionLocally,
@@ -44,8 +52,9 @@ import { toPickedAttachment, uploadMediaToCloudinary, validatePickedMedia } from
 import { formatBytes, profileDisplayName } from '../../lib/format';
 import { useResponsiveLayout } from '../../lib/layout';
 import { supabase } from '../../lib/supabase';
-import { colors, radius } from '../../lib/theme';
+import { colors, radius, createThemedStyles } from '../../lib/theme';
 import type { MediaType, Message, PickedAttachment, Profile, UIMessage } from '../../lib/types';
+import { useTheme } from '../../lib/ThemeContext';
 
 const PAGE_SIZE = 50;
 const MAX_MESSAGE_LENGTH = 4000;
@@ -89,6 +98,7 @@ function mergeMessages(existing: UIMessage[], incoming: Message[]): UIMessage[] 
 }
 
 export default function ChatScreen() {
+  useTheme();
   const router = useRouter();
   const { startOutgoingCall } = useCall();
   const insets = useSafeAreaInsets();
@@ -123,6 +133,7 @@ export default function ChatScreen() {
   const [uploadingType, setUploadingType] = useState<MediaType | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const sendingRef = useRef(false);
+  const outboxFlushingRef = useRef(false);
 
   const [replyTarget, setReplyTarget] = useState<UIMessage | null>(null);
   const [editingTarget, setEditingTarget] = useState<UIMessage | null>(null);
@@ -135,8 +146,17 @@ export default function ChatScreen() {
   const peerTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [lightboxUri, setLightboxUri] = useState<string | null>(null);
+  const [showPeerPhoto, setShowPeerPhoto] = useState(false);
+  const [myBlueTicks, setMyBlueTicks] = useState(true);
+  const [clearedAt, setClearedAt] = useState<string | null>(null);
+  const [blockedByMe, setBlockedByMe] = useState(false);
+  const [blockedEitherWay, setBlockedEitherWay] = useState(false);
+  const blockedRef = useRef(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [blocking, setBlocking] = useState(false);
 
   const peerName = profileDisplayName(peer);
+  const peerAvatarUri = peer ? visibleAvatarUri(me, peer) : null;
   const flatListRef = useRef<FlatList<UIMessage>>(null);
   const hiddenIdsRef = useRef<Set<string>>(new Set());
   const clearedAtRef = useRef<string | null>(null);
@@ -149,14 +169,24 @@ export default function ChatScreen() {
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  function isCreatedBeforeClear(createdAt: string): boolean {
+    if (!clearedAtRef.current) return false;
+    const cleared = Date.parse(clearedAtRef.current);
+    const created = Date.parse(createdAt);
+    return !Number.isNaN(cleared) && !Number.isNaN(created) && created <= cleared;
+  }
+
   function isVisibleMessage(message: Message): boolean {
+    if (blockedRef.current) return false;
     if (hiddenIdsRef.current.has(message.id)) return false;
-    if (clearedAtRef.current) {
-      const cleared = Date.parse(clearedAtRef.current);
-      const created = Date.parse(message.created_at);
-      if (!Number.isNaN(cleared) && !Number.isNaN(created) && created <= cleared) return false;
-    }
+    if (isCreatedBeforeClear(message.created_at)) return false;
     return true;
+  }
+
+  function scrollToNewest() {
+    requestAnimationFrame(() => {
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+    });
   }
 
   /* ------------------------- Realtime room handlers ------------------------- */
@@ -230,7 +260,7 @@ export default function ChatScreen() {
   });
 
   function sendTypingEvent(typing: boolean) {
-    if (!me) return;
+    if (!me || blockedRef.current) return;
     // Room channel broadcast ({ isTyping }, zero DB writes).
     sendRoomTyping(typing);
     // Inbox channel broadcast read by the Chats list's "typing…" preview.
@@ -259,13 +289,37 @@ export default function ChatScreen() {
         setMe(userId);
         const prefs = readChatPrefs(data.session?.user);
         hiddenIdsRef.current = new Set(prefs.hiddenMessageIds);
-        clearedAtRef.current = peerId ? prefs.clears[peerId] ?? null : null;
+        const savedClearedAt = peerId ? prefs.clears[peerId] ?? null : null;
+        clearedAtRef.current = savedClearedAt;
+        setClearedAt(savedClearedAt);
+        if (userId && peerId) {
+          void Promise.all([
+            fetchMyBlockedIds(userId),
+            isBlockedBetween(userId, peerId),
+          ]).then(([mine, either]) => {
+            setBlockedByMe(mine.includes(peerId));
+            blockedRef.current = either;
+            setBlockedEitherWay(either);
+          }).catch(() => {});
+        }
         if (!userId) {
           setLoadingInitial(false);
           setLoadError('You are not signed in.');
-        } else if (!peerId) {
-          setLoadingInitial(false);
-          setLoadError('Missing chat recipient.');
+        } else {
+          // Own read-receipt preference.
+          void supabase
+            .from('profiles')
+            .select('blue_ticks')
+            .eq('id', userId)
+            .maybeSingle()
+            .then(({ data: own }) => {
+              if (cancelled || !own) return;
+              if (typeof own.blue_ticks === 'boolean') setMyBlueTicks(own.blue_ticks);
+            });
+          if (!peerId) {
+            setLoadingInitial(false);
+            setLoadError('Missing chat recipient.');
+          }
         }
       })
       .catch(() => {
@@ -283,16 +337,13 @@ export default function ChatScreen() {
     if (!peerId) return;
     let cancelled = false;
     setProfileError(null);
-    supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', peerId)
-      .maybeSingle()
-      .then(({ data, error }) => {
+    withProfileSource((table) =>
+      supabase.from(table).select('*').eq('id', peerId).maybeSingle(),
+    ).then(({ data, error }) => {
         if (cancelled) return;
         if (error) {
           console.warn('[chat] Profile lookup failed:', error.message);
-          setProfileError(error.message);
+          setProfileError(error.message ?? 'Could not load this profile.');
           return;
         }
         if (data) {
@@ -327,7 +378,16 @@ export default function ChatScreen() {
         if (cancelled) return;
 
         const rows = ((data ?? []) as Message[]).filter(isVisibleMessage);
-        setMessages((previous) => mergeMessages(previous, rows));
+        const queued = (await getOutboxEntries())
+          .filter(
+            (entry) =>
+              entry.senderId === me &&
+              entry.receiverId === peerId &&
+              !isCreatedBeforeClear(entry.createdAt),
+          )
+          .map(outboxEntryToMessage);
+        if (cancelled) return;
+        setMessages((previous) => mergeMessages(previous, [...rows, ...queued]));
         setHasMore(rows.length === PAGE_SIZE);
       } catch (unexpected) {
         if (cancelled) return;
@@ -359,6 +419,10 @@ export default function ChatScreen() {
         .lt('created_at', oldest.created_at)
         .limit(PAGE_SIZE);
       if (error) throw error;
+      if (isCreatedBeforeClear(oldest.created_at)) {
+        setHasMore(false);
+        return;
+      }
       const rows = ((data ?? []) as Message[]).filter(isVisibleMessage);
       setMessages((previous) => mergeMessages(previous, rows));
       setHasMore(rows.length === PAGE_SIZE);
@@ -418,7 +482,9 @@ export default function ChatScreen() {
         if (cancelled || !data) return;
         setReplyCache((previous) => {
           const next = { ...previous };
-          for (const row of data as Message[]) next[row.id] = row;
+          for (const row of data as Message[]) {
+            if (isVisibleMessage(row)) next[row.id] = row;
+          }
           return next;
         });
       });
@@ -428,12 +494,40 @@ export default function ChatScreen() {
     };
   }, [messages, replyCache]);
 
-  // 6. Typing / presence lifecycle: focus + foreground state.
+  // 6. Typing / presence lifecycle + latest clear/block state on focus.
   useFocusEffect(
     useCallback(() => {
       setIsFocused(true);
-      return () => setIsFocused(false);
-    }, []),
+      void setActiveNativeChat(peerId ?? null);
+      let active = true;
+      if (me && peerId) {
+        void Promise.all([
+          supabase.auth.getUser().then(({ data }) => readChatPrefs(data.user)),
+          fetchMyBlockedIds(me),
+          isBlockedBetween(me, peerId),
+        ]).then(([prefs, mine, either]) => {
+          if (!active) return;
+          const nextClearedAt = prefs.clears[peerId] ?? null;
+          setBlockedByMe(mine.includes(peerId));
+          blockedRef.current = either;
+          setBlockedEitherWay(either);
+          if (nextClearedAt !== clearedAtRef.current) {
+            clearedAtRef.current = nextClearedAt;
+            setClearedAt(nextClearedAt);
+            hiddenIdsRef.current = new Set(prefs.hiddenMessageIds);
+            setMessages([]);
+            setReplyCache({});
+            setHasMore(false);
+            scrollToNewest();
+          }
+        }).catch(() => {});
+      }
+      return () => {
+        active = false;
+        setIsFocused(false);
+        void setActiveNativeChat(null);
+      };
+    }, [me, peerId]),
   );
 
   useEffect(() => {
@@ -445,32 +539,51 @@ export default function ChatScreen() {
 
   // When the recipient is actively viewing this chat, batch-mark incoming
   // unread messages as read. The sender's ticks turn blue via Realtime UPDATE.
+  // If the user turned blue ticks off, only delivery is acknowledged so the
+  // sender never sees blue read receipts from them.
   useEffect(() => {
     if (!me || !peerId || !isFocused || !appActive) return;
     const hasUnread = messages.some(
-      (m) => m.sender_id === peerId && m.receiver_id === me && !m.localState && m.status !== 'read',
+      (m) =>
+        m.sender_id === peerId &&
+        m.receiver_id === me &&
+        !m.localState &&
+        (myBlueTicks ? m.status !== 'read' : m.status === 'sent'),
     );
-    if (!hasUnread || readSyncRef.current) return;
+    if (!hasUnread || readSyncRef.current || blockedRef.current) return;
 
     readSyncRef.current = true;
-    void markMessagesRead(peerId)
-      .then(() => {
-        const readAt = new Date().toISOString();
-        setMessages((previous) =>
-          previous.map((m) =>
-            m.sender_id === peerId && m.receiver_id === me && m.status !== 'read'
-              ? { ...m, status: 'read', read_at: m.read_at ?? readAt }
-              : m,
-          ),
-        );
-      })
+    const sync = myBlueTicks
+      ? markMessagesRead(peerId).then((updatedCount) => {
+          if (updatedCount <= 0 || blockedRef.current) return;
+          const readAt = new Date().toISOString();
+          setMessages((previous) =>
+            previous.map((m) =>
+              m.sender_id === peerId && m.receiver_id === me && m.status !== 'read'
+                ? { ...m, status: 'read', read_at: m.read_at ?? readAt }
+                : m,
+            ),
+          );
+        })
+      : markMessagesDelivered(peerId).then((updatedCount) => {
+          if (updatedCount <= 0 || blockedRef.current) return;
+          setMessages((previous) =>
+            previous.map((m) =>
+              m.sender_id === peerId && m.receiver_id === me && m.status === 'sent'
+                ? { ...m, status: 'delivered' }
+                : m,
+            ),
+          );
+        });
+
+    void sync
       .catch((error) => {
-        console.warn('[chat] Failed to mark messages read:', error);
+        console.warn('[chat] Failed to sync message status:', error);
       })
       .finally(() => {
         readSyncRef.current = false;
       });
-  }, [me, peerId, isFocused, appActive, messages]);
+  }, [me, peerId, isFocused, appActive, messages, myBlueTicks]);
 
   // Reset typing state when switching rooms.
   useEffect(() => {
@@ -498,7 +611,7 @@ export default function ChatScreen() {
   }
 
   function handleToggleReaction(message: UIMessage, emoji: string) {
-    if (!me || message.localState === 'sending') return;
+    if (!me || message.localState) return;
     if (parseMessageContent(message.content).isDeleted) return;
 
     const previous = message.reactions ?? {};
@@ -535,7 +648,7 @@ export default function ChatScreen() {
   }
 
   function startReply(message: UIMessage) {
-    if (message.localState === 'sending' || parseMessageContent(message.content).isDeleted || !me) {
+    if (message.localState || parseMessageContent(message.content).isDeleted || !me) {
       return;
     }
     if (editingTarget) cancelEdit();
@@ -721,7 +834,7 @@ export default function ChatScreen() {
   }
 
   async function handleSend() {
-    if (sendingRef.current || !me || !peerId) return;
+    if (sendingRef.current || !me || !peerId || blockedEitherWay) return;
     if (editingTarget) {
       await saveEdit();
       return;
@@ -732,7 +845,7 @@ export default function ChatScreen() {
 
     stopTyping();
     const pendingReply =
-      replyTarget && replyTarget.localState !== 'sending' ? replyTarget : null;
+      replyTarget && !replyTarget.localState ? replyTarget : null;
     const pendingAttachment = attachment;
     let storedContent: string | null = content || null;
     if (pendingReply) {
@@ -772,11 +885,12 @@ export default function ChatScreen() {
     setText('');
     setReplyTarget(null);
     setAttachment(null);
+    scrollToNewest();
+
+    let mediaUrl: string | null = null;
+    let mediaType: MediaType | null = null;
 
     try {
-      let mediaUrl: string | null = null;
-      let mediaType: MediaType | null = null;
-
       if (pendingAttachment) {
         setUploadingType(pendingAttachment.type);
         setUploadProgress(0);
@@ -810,16 +924,44 @@ export default function ChatScreen() {
         mergeMessages(previous.filter((message) => message.id !== tempId), [saved]),
       );
     } catch (error) {
-      // Roll back the optimistic bubble and restore the draft so the user can retry.
-      setMessages((previous) => previous.filter((message) => message.id !== tempId));
-      setAttachment(pendingAttachment);
-      setText(content);
-      setReplyTarget(pendingReply);
-      const message = error instanceof Error ? error.message : 'Please try again.';
-      const hint = /reply_to_id|schema cache|column .* does not exist/i.test(message)
-        ? ' Run supabase_features_migration.sql in the Supabase SQL Editor, then try again.'
-        : '';
-      showAlert('Message not sent', `${message}${hint}`);
+      if (isNetworkError(error)) {
+        // WhatsApp-style offline outbox: keep the bubble with a single grey tick
+        // and retry automatically once the network is back.
+        await enqueueOutbox({
+          tempId,
+          senderId: me,
+          receiverId: peerId,
+          content: storedContent,
+          createdAt: optimistic.created_at,
+          attachment: pendingAttachment,
+          mediaUrl,
+          mediaType,
+        });
+        setMessages((previous) =>
+          previous.map((m) =>
+            m.id === tempId
+              ? {
+                  ...m,
+                  localState: 'pending',
+                  media_url: mediaUrl ?? m.media_url,
+                  media_type: mediaType ?? m.media_type,
+                }
+              : m,
+          ),
+        );
+        showToast('No internet — will send when you are back online.', 'info', 'Waiting for network');
+      } else {
+        // Server rejection: roll back and restore the draft.
+        setMessages((previous) => previous.filter((message) => message.id !== tempId));
+        setAttachment(pendingAttachment);
+        setText(content);
+        setReplyTarget(pendingReply);
+        const message = error instanceof Error ? error.message : 'Please try again.';
+        const hint = /reply_to_id|schema cache|column .* does not exist/i.test(message)
+          ? ' Run supabase_features_migration.sql in the Supabase SQL Editor, then try again.'
+          : '';
+        showAlert('Message not sent', `${message}${hint}`);
+      }
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -827,6 +969,76 @@ export default function ChatScreen() {
       setUploadProgress(null);
     }
   }
+
+  const flushOutbox = useCallback(async () => {
+    if (!me || !peerId || outboxFlushingRef.current) return;
+    outboxFlushingRef.current = true;
+    try {
+      const allQueued = await getOutboxEntries();
+      const stale = allQueued.filter(
+        (entry) =>
+          entry.senderId === me &&
+          entry.receiverId === peerId &&
+          isCreatedBeforeClear(entry.createdAt),
+      );
+      for (const entry of stale) await removeOutboxEntry(entry.tempId);
+      const queued = allQueued.filter(
+        (entry: OutboxEntry) =>
+          entry.senderId === me &&
+          entry.receiverId === peerId &&
+          !isCreatedBeforeClear(entry.createdAt),
+      );
+      for (const entry of queued) {
+        let mediaUrl = entry.mediaUrl ?? null;
+        let mediaType = entry.mediaType ?? null;
+        try {
+          if (!mediaUrl && entry.attachment) {
+            const uploaded = await uploadMediaToCloudinary(entry.attachment.uri, entry.attachment.type);
+            mediaUrl = uploaded.url;
+            mediaType = uploaded.type;
+            await updateOutboxEntry(entry.tempId, { mediaUrl, mediaType });
+            setMessages((previous) =>
+              previous.map((m) =>
+                m.id === entry.tempId ? { ...m, media_url: mediaUrl, media_type: mediaType } : m,
+              ),
+            );
+          }
+          const { data, error } = await supabase
+            .from('messages')
+            .insert({
+              sender_id: entry.senderId,
+              receiver_id: entry.receiverId,
+              content: entry.content,
+              media_url: mediaUrl,
+              media_type: mediaType,
+            })
+            .select()
+            .single();
+          if (error) throw error;
+          await removeOutboxEntry(entry.tempId);
+          setMessages((previous) =>
+            mergeMessages(previous.filter((m) => m.id !== entry.tempId), [data as Message]),
+          );
+        } catch (error) {
+          if (isNetworkError(error)) break;
+          await removeOutboxEntry(entry.tempId);
+          setMessages((previous) => previous.filter((m) => m.id !== entry.tempId));
+          showAlert('Message not sent', error instanceof Error ? error.message : 'Please try again.');
+        }
+      }
+    } finally {
+      outboxFlushingRef.current = false;
+    }
+  }, [me, peerId]);
+
+  useEffect(() => {
+    if (!me || !peerId || !appActive) return;
+    const hasPending = messages.some((m) => m.localState === 'pending');
+    if (!hasPending) return;
+    void flushOutbox();
+    const timer = setInterval(() => void flushOutbox(), 4000);
+    return () => clearInterval(timer);
+  }, [me, peerId, appActive, messages, flushOutbox]);
 
   function confirmDeleteChat() {
     if (!me || !peerId || deletingChat) return;
@@ -847,9 +1059,9 @@ export default function ChatScreen() {
     try {
       const { data } = await supabase.auth.getSession();
       const prefs = readChatPrefs(data.session?.user);
-      const clearedAt = new Date().toISOString();
-      await saveChatPrefs({ ...prefs, clears: { ...prefs.clears, [peerId]: clearedAt } });
-      clearedAtRef.current = clearedAt;
+      const nextClearedAt = await clearChatForPeer(prefs, peerId);
+      clearedAtRef.current = nextClearedAt;
+      setClearedAt(nextClearedAt);
       setPeerTyping(false);
       setReplyTarget(null);
       setEditingTarget(null);
@@ -859,7 +1071,8 @@ export default function ChatScreen() {
       setMessages([]);
       setReplyCache({});
       setHasMore(false);
-      showToast('Chat cleared for you only.', 'success', 'Done');
+      scrollToNewest();
+      showToast('Chat cleared. New messages will start a fresh chat.', 'success', 'Done');
       if (router.canGoBack()) router.back();
       else router.replace('/(tabs)');
     } catch (error) {
@@ -869,8 +1082,53 @@ export default function ChatScreen() {
     }
   }
 
+  function confirmBlockPeer() {
+    if (!me || !peerId || blocking) return;
+    confirmAction({
+      title: blockedByMe ? `Unblock ${peerName}?` : `Block ${peerName}?`,
+      message: blockedByMe
+        ? `${peerName} will be able to message and call you again.`
+        : `Blocked contacts can't send you messages or call you, and this chat will be hidden from your list.`,
+      confirmText: blockedByMe ? 'Unblock' : 'Block',
+      destructive: !blockedByMe,
+      onConfirm: () => { void toggleBlockPeer(); },
+    });
+  }
+
+  async function toggleBlockPeer() {
+    if (!me || !peerId || blocking) return;
+    const shouldBlock = !blockedByMe;
+    setBlocking(true);
+    try {
+      if (shouldBlock) {
+        await blockPeer(me, peerId);
+        setBlockedByMe(true);
+        blockedRef.current = true;
+        setBlockedEitherWay(true);
+        showToast(`${peerName} blocked.`, 'success', 'Done');
+        if (router.canGoBack()) router.back();
+        else router.replace('/(tabs)');
+      } else {
+        await unblockPeer(me, peerId);
+        setBlockedByMe(false);
+        const either = await isBlockedBetween(me, peerId);
+        blockedRef.current = either;
+        setBlockedEitherWay(either);
+        showToast(`${peerName} unblocked.`, 'success', 'Done');
+        setAttempt((value) => value + 1);
+      }
+    } catch (error) {
+      showAlert(
+        shouldBlock ? 'Could not block user' : 'Could not unblock user',
+        error instanceof Error ? error.message : 'Please try again.',
+      );
+    } finally {
+      setBlocking(false);
+    }
+  }
+
   function handleStartCall(kind: CallKind) {
-    if (!peerId || !peer) return;
+    if (!peerId || !peer || blockedEitherWay) return;
     void startOutgoingCall(peerId, kind).catch((error) => {
       showAlert(
         'Could not start call',
@@ -883,12 +1141,30 @@ export default function ChatScreen() {
     const map = new Map<string, Message>();
     for (const message of messages) map.set(message.id, message);
     for (const [id, message] of Object.entries(replyCache)) {
-      if (!map.has(id)) map.set(id, message);
+      if (!map.has(id) && isVisibleMessage(message)) map.set(id, message);
     }
     return map;
   }, [messages, replyCache]);
 
-  const canSend = (text.trim().length > 0 || attachment != null) && !sending;
+  const canSend =
+    (text.trim().length > 0 || attachment != null) && !sending && !blockedEitherWay;
+  const options: ChatOptionItem[] = [
+    { key: 'contact', label: 'View contact', icon: 'person-outline', onPress: () => { setOptionsOpen(false); setShowPeerPhoto(true); } },
+    {
+      key: 'block',
+      label: blockedByMe ? `Unblock ${peerName}` : `Block ${peerName}`,
+      icon: blockedByMe ? 'checkmark-circle-outline' : 'ban-outline',
+      destructive: !blockedByMe,
+      onPress: () => { setOptionsOpen(false); confirmBlockPeer(); },
+    },
+    {
+      key: 'clear',
+      label: 'Clear chat',
+      icon: 'trash-outline',
+      destructive: true,
+      onPress: () => { setOptionsOpen(false); confirmDeleteChat(); },
+    },
+  ];
   const displayError = loadError ?? profileError;
   const showEmptyState = !loadingInitial && !displayError && messages.length === 0;
 
@@ -905,7 +1181,7 @@ export default function ChatScreen() {
   const activeSelectedDeleted = Boolean(activeSelectedParsed?.isDeleted);
   const showReactionBar =
     activeSelected != null &&
-    activeSelected.localState !== 'sending' &&
+    !activeSelected.localState &&
     !activeSelectedDeleted;
   const reactionBarTop = selectedAnchor
     ? Math.max(insets.top + 8, Math.min(selectedAnchor.y - 66, windowHeight - 360))
@@ -931,7 +1207,12 @@ export default function ChatScreen() {
           <Ionicons name="chevron-back" size={24} color={colors.text} />
         </Pressable>
 
-        <Avatar name={peer ? peerName : '?'} uri={peer?.avatar_url} size={40} />
+        <Avatar
+          name={peer ? peerName : '?'}
+          uri={peerAvatarUri}
+          size={40}
+          onPress={() => setShowPeerPhoto(true)}
+        />
 
         <View style={styles.headerText}>
           <Text style={styles.headerTitle} numberOfLines={1}>
@@ -941,7 +1222,7 @@ export default function ChatScreen() {
             style={[styles.headerSubtitle, (peerTyping || peerOnline) && styles.headerSubtitleOnline]}
             numberOfLines={1}
           >
-            {peerTyping ? 'typing…' : peerOnline ? 'Online' : peer?.email ?? 'Offline'}
+            {peerTyping ? 'typing…' : peerOnline ? 'Online' : 'Offline'}
           </Text>
         </View>
 
@@ -953,7 +1234,7 @@ export default function ChatScreen() {
             (!peer || deletingChat) && styles.disabled,
           ]}
           onPress={() => handleStartCall('voice')}
-          disabled={!peer || deletingChat}
+          disabled={!peer || deletingChat || blockedEitherWay}
           accessibilityRole="button"
           accessibilityLabel={`Start voice call with ${peerName}`}
           hitSlop={4}
@@ -969,7 +1250,7 @@ export default function ChatScreen() {
             (!peer || deletingChat) && styles.disabled,
           ]}
           onPress={() => handleStartCall('video')}
-          disabled={!peer || deletingChat}
+          disabled={!peer || deletingChat || blockedEitherWay}
           accessibilityRole="button"
           accessibilityLabel={`Start video call with ${peerName}`}
           hitSlop={4}
@@ -980,27 +1261,22 @@ export default function ChatScreen() {
         <Pressable
           style={({ pressed }) => [
             styles.headerButton,
-            styles.headerDeleteButton,
+            styles.headerMenuButton,
             pressed && styles.pressed,
-            deletingChat && styles.disabled,
           ]}
-          onPress={confirmDeleteChat}
-          disabled={deletingChat}
+          onPress={() => setOptionsOpen(true)}
           accessibilityRole="button"
-          accessibilityLabel="Delete chat"
+          accessibilityLabel={`More options for ${peerName}`}
           hitSlop={8}
         >
-          {deletingChat ? (
-            <ActivityIndicator size="small" color={colors.danger} />
-          ) : (
-            <Ionicons name="trash-outline" size={20} color={colors.danger} />
-          )}
+          <Ionicons name="ellipsis-vertical" size={21} color={colors.text} />
         </Pressable>
       </View>
 
       <KeyboardAvoidingView style={styles.flex} behavior={keyboardBehavior}>
         <View style={styles.listArea}>
           <FlatList
+            key={`${peerId}:${clearedAt ?? 'none'}`}
             ref={flatListRef}
             data={messages}
             inverted
@@ -1020,6 +1296,7 @@ export default function ChatScreen() {
                   repliedMessage={repliedMessage}
                   replyAuthorName={repliedMessage?.sender_id === me ? 'You' : peerName}
                   highlighted={highlightId === item.id}
+                  showBlueTicks={myBlueTicks}
                   onReply={startReply}
                   onLongPress={openMessageMenu}
                   onReactionPress={(message, emoji) =>
@@ -1195,6 +1472,28 @@ export default function ChatScreen() {
           </View>
         ) : null}
 
+        {blockedEitherWay ? (
+          <View style={[styles.blockedBanner, { marginHorizontal: isCompact ? 8 : Math.max(horizontalPadding, 12) }]}>
+            <Ionicons name="ban-outline" size={18} color={colors.danger} />
+            <Text style={styles.blockedBannerText} numberOfLines={2}>
+              {blockedByMe
+                ? `You blocked ${peerName}. Unblock to chat again.`
+                : `You can't send messages to ${peerName}.`}
+            </Text>
+            {blockedByMe ? (
+              <Pressable
+                onPress={confirmBlockPeer}
+                disabled={blocking}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Unblock ${peerName}`}
+              >
+                <Text style={styles.blockedBannerAction}>Unblock</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         {/* Composer */}
         <View
           style={[
@@ -1206,10 +1505,10 @@ export default function ChatScreen() {
             style={({ pressed }) => [
               styles.composerIconButton,
               pressed && styles.pressed,
-              (sending || editingTarget != null) && styles.disabled,
+              (sending || editingTarget != null || blockedEitherWay) && styles.disabled,
             ]}
             onPress={() => void pickAttachment()}
-            disabled={sending || editingTarget != null}
+            disabled={sending || editingTarget != null || blockedEitherWay}
             accessibilityRole="button"
             accessibilityLabel="Attach photo or video"
           >
@@ -1225,7 +1524,7 @@ export default function ChatScreen() {
             placeholderTextColor={colors.textMuted}
             multiline
             maxLength={MAX_MESSAGE_LENGTH}
-            editable={!sending}
+            editable={!sending && !blockedEitherWay}
             textAlignVertical="center"
             keyboardAppearance="dark"
             selectionColor={colors.primaryText}
@@ -1290,7 +1589,7 @@ export default function ChatScreen() {
           <View style={styles.actionSheet}>
             {activeSelected &&
             !activeSelectedDeleted &&
-            activeSelected.localState !== 'sending' ? (
+            !activeSelected.localState ? (
               <Pressable
                 style={styles.actionItem}
                 onPress={() => startReply(activeSelected)}
@@ -1323,7 +1622,7 @@ export default function ChatScreen() {
             ) : null}
             {activeSelected?.sender_id === me &&
             !activeSelectedDeleted &&
-            activeSelected.localState !== 'sending' ? (
+            !activeSelected.localState ? (
               <Pressable
                 style={styles.actionItem}
                 onPress={() => void deleteForEveryone(activeSelected)}
@@ -1383,6 +1682,21 @@ export default function ChatScreen() {
           </Pressable>
         </View>
       </Modal>
+
+      {/* Profile photo viewer */}
+      <ProfilePhotoModal
+        visible={showPeerPhoto && peer != null}
+        profile={peer}
+        avatarUri={peerAvatarUri}
+        onClose={() => setShowPeerPhoto(false)}
+      />
+
+      {/* Header three-dot menu */}
+      <ChatOptionsSheet
+        visible={optionsOpen}
+        options={options}
+        onClose={() => setOptionsOpen(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -1391,7 +1705,7 @@ export default function ChatScreen() {
 /*                                   Styles                                   */
 /* -------------------------------------------------------------------------- */
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   safeArea: {
     flex: 1,
     backgroundColor: colors.background,
@@ -1428,8 +1742,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(110, 231, 183, 0.16)',
   },
-  headerDeleteButton: {
-    backgroundColor: colors.dangerSoft,
+  headerMenuButton: {
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   headerText: {
     flex: 1,
@@ -1643,6 +1959,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  blockedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.dangerSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(248,113,113,0.25)',
+    marginBottom: 4,
+  },
+  blockedBannerText: { flex: 1, fontSize: 13, color: colors.danger },
+  blockedBannerAction: { fontSize: 13, fontWeight: '800', color: colors.danger },
   composer: {
     flexDirection: 'row',
     alignItems: 'flex-end',
@@ -1718,4 +2048,4 @@ const styles = StyleSheet.create({
   actionDanger: { color: colors.danger },
   actionCancel: { justifyContent: 'center', marginTop: 4, backgroundColor: colors.surfaceRaised },
   actionCancelText: { fontSize: 15, fontWeight: '700', color: colors.textMuted },
-});
+}));

@@ -5,11 +5,23 @@ export type MessageStatus = 'sent' | 'delivered' | 'read';
 /** emoji -> array of user ids who reacted with it, e.g. { "👍": ["uuid"] } */
 export type ReactionMap = Record<string, string[]>;
 
+export type AvatarVisibility = 'everyone' | 'nobody';
+
 export interface Profile {
   id: string;
   email: string;
   display_name: string | null;
   avatar_url: string | null;
+  /** Who can see this user's profile photo (subject to avatar_exceptions). */
+  avatar_visibility?: AvatarVisibility;
+  /** User ids exempt from avatar_visibility (hidden when 'everyone', allowed when 'nobody'). */
+  avatar_exceptions?: string[];
+  /** When true, other users cannot see this user's email. */
+  hide_email?: boolean;
+  /** Whether this user receives message push notifications. */
+  notifications_enabled?: boolean;
+  /** Whether read receipts (blue ticks) are shared with / shown to this user. */
+  blue_ticks?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -34,7 +46,7 @@ export interface Message {
 /** A message as rendered in the chat list (adds optimistic-send state). */
 export interface UIMessage extends Message {
   /** Client-only send state; never persisted. */
-  localState?: 'sending' | 'failed';
+  localState?: 'sending' | 'pending' | 'failed';
 }
 
 export interface CloudinaryUploadResult {

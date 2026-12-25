@@ -1,39 +1,74 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
-  StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import Constants from 'expo-constants';
 
 import { showAlert, confirmAction } from '../../lib/alert';
+import { fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
+import { showToast } from '../../lib/toast';
 import { Avatar } from '../../components/Avatar';
 import { toPickedAttachment, uploadMediaToCloudinary, validatePickedMedia } from '../../lib/cloudinary';
 import { profileDisplayName } from '../../lib/format';
+import { visibleAvatarUri } from '../../lib/privacy';
 import { useResponsiveLayout } from '../../lib/layout';
+import {
+  getNotificationPermission,
+  registerPushToken,
+  requestNotificationPermission,
+  showLocalNotification,
+  unregisterPushToken,
+  type NotificationPermissionState,
+} from '../../lib/notifications';
+import {
+  isMissingColumnError,
+  MISSING_MIGRATION_HINT,
+  withProfileSource,
+} from '../../lib/profiles';
 import { supabase } from '../../lib/supabase';
-import { colors, radius } from '../../lib/theme';
-import type { Profile } from '../../lib/types';
+import { Platform } from 'react-native';
+import { stopNativeNotifications, syncNativeNotifications } from '../../lib/nativeNotifications';
+import { colors, createThemedStyles, radius } from '../../lib/theme';
+import { useTheme } from '../../lib/ThemeContext';
+import type { AvatarVisibility, Profile } from '../../lib/types';
 
 type Feedback = {
   kind: 'success' | 'error';
   text: string;
 };
 
+type ProfilePatch = Partial<
+  Pick<
+    Profile,
+    | 'display_name'
+    | 'avatar_url'
+    | 'avatar_visibility'
+    | 'avatar_exceptions'
+    | 'hide_email'
+    | 'notifications_enabled'
+    | 'blue_ticks'
+  >
+>;
+
 const MAX_DISPLAY_NAME_LENGTH = 40;
 
 export default function SettingsScreen() {
+  const router = useRouter();
   const { width, horizontalPadding, contentMaxWidth, keyboardBehavior } = useResponsiveLayout();
+  const { themeId, themes, setTheme } = useTheme();
 
   const [userId, setUserId] = useState<string | null>(null);
   const [email, setEmail] = useState('');
@@ -52,6 +87,29 @@ export default function SettingsScreen() {
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSaved, setNameSaved] = useState(false);
 
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+  const [privacyFeedback, setPrivacyFeedback] = useState<Feedback | null>(null);
+
+  const [notifBusy, setNotifBusy] = useState(false);
+  const [notifFeedback, setNotifFeedback] = useState<Feedback | null>(null);
+  const [notifPermission, setNotifPermission] =
+    useState<NotificationPermissionState>('undetermined');
+
+  const [exceptionsVisible, setExceptionsVisible] = useState(false);
+  const [exceptionProfiles, setExceptionProfiles] = useState<Profile[]>([]);
+  const [selectedExceptions, setSelectedExceptions] = useState<string[]>([]);
+  const [exceptionSearch, setExceptionSearch] = useState('');
+  const [exceptionsLoading, setExceptionsLoading] = useState(false);
+  const [exceptionsSaving, setExceptionsSaving] = useState(false);
+  const [blockedVisible, setBlockedVisible] = useState(false);
+  const [blockedIds, setBlockedIds] = useState<string[]>([]);
+  const [blockedProfiles, setBlockedProfiles] = useState<Profile[]>([]);
+  const [blockedLoading, setBlockedLoading] = useState(false);
+  const [unblockingId, setUnblockingId] = useState<string | null>(null);
+
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+
   const hasLoadedRef = useRef(false);
 
   const loadProfile = useCallback(async (showSpinner: boolean) => {
@@ -60,6 +118,8 @@ export default function SettingsScreen() {
     setFeedback(null);
     setNameError(null);
     setNameSaved(false);
+    setPrivacyFeedback(null);
+    setNotifFeedback(null);
 
     try {
       const {
@@ -73,8 +133,23 @@ export default function SettingsScreen() {
 
       setUserId(user.id);
       setEmail(user.email ?? '');
+      setNotifPermission(await getNotificationPermission());
+      void fetchMyBlockedIds(user.id).then(setBlockedIds).catch(() => {});
 
-      const result = await supabase.from('profiles').select('*').eq('id', user.id).maybeSingle();
+      // Only admins see the Admin panel entry. The RPC returns false when the
+      // admin migration has not been applied, so this degrades gracefully.
+      try {
+        const { data: adminFlag, error: adminFlagError } = await supabase.rpc('is_admin');
+        setIsAdmin(!adminFlagError && adminFlag === true);
+      } catch {
+        setIsAdmin(false);
+      }
+
+      // profile_directory returns the owner's real email and avatar, plus all
+      // privacy / notification preferences.
+      const result = await withProfileSource((table) =>
+        supabase.from(table).select('*').eq('id', user.id).maybeSingle(),
+      );
       if (result.error) throw result.error;
 
       let row = result.data as Profile | null;
@@ -122,9 +197,7 @@ export default function SettingsScreen() {
     void loadProfile(false);
   }, [loadProfile]);
 
-  async function updateProfile(
-    patch: Partial<Pick<Profile, 'display_name' | 'avatar_url'>>,
-  ): Promise<Profile> {
+  async function updateProfile(patch: ProfilePatch): Promise<Profile> {
     if (!userId) throw new Error('You are not signed in.');
     const { data, error } = await supabase
       .from('profiles')
@@ -132,7 +205,16 @@ export default function SettingsScreen() {
       .eq('id', userId)
       .select('*')
       .single();
-    if (error) throw error;
+    if (error) {
+      if (isMissingColumnError(error)) {
+        console.warn(
+          '[settings] Profile column missing — apply supabase_privacy_notifications_migration.sql:',
+          error.message,
+        );
+        throw new Error(MISSING_MIGRATION_HINT.trim());
+      }
+      throw error;
+    }
     return data as Profile;
   }
 
@@ -247,6 +329,244 @@ export default function SettingsScreen() {
     });
   }
 
+  /* ------------------------------ Notifications ----------------------------- */
+
+  async function toggleNotifications(next: boolean) {
+    if (notifBusy || !userId) return;
+    setNotifBusy(true);
+    setNotifFeedback(null);
+    try {
+      if (next) {
+        const granted = await requestNotificationPermission();
+        setNotifPermission(granted ? 'granted' : 'denied');
+        if (!granted) {
+          setNotifFeedback({
+            kind: 'error',
+            text: 'Notification permission was denied. Allow notifications for Varta in your device settings and try again.',
+          });
+          return;
+        }
+      }
+
+      const updated = await updateProfile({ notifications_enabled: next });
+      setProfile(updated);
+
+      if (next) {
+        let registered = false;
+        if (Platform.OS === 'android') {
+          const { data: sessionData } = await supabase.auth.getSession();
+          const session = sessionData.session;
+          if (session) {
+            registered = await syncNativeNotifications({
+              userId,
+              accessToken: session.access_token,
+              refreshToken: session.refresh_token,
+              notificationsEnabled: true,
+            });
+          }
+        } else {
+          registered = await registerPushToken(userId);
+        }
+        setNotifFeedback({
+          kind: registered || Platform.OS === 'android' ? 'success' : 'error',
+          text:
+            registered || Platform.OS === 'android'
+              ? 'Message notifications are on. You will get alerts for new messages even in the background.'
+              : 'Message notifications are on for this device, but push registration failed.',
+        });
+      } else {
+        await unregisterPushToken();
+        if (Platform.OS === 'android') await stopNativeNotifications();
+        setNotifFeedback({ kind: 'success', text: 'Message notifications are off.' });
+      }
+    } catch (unexpected) {
+      setNotifFeedback({
+        kind: 'error',
+        text:
+          unexpected instanceof Error ? unexpected.message : 'Could not update notifications.',
+      });
+    } finally {
+      setNotifBusy(false);
+    }
+  }
+
+  async function sendTestNotification() {
+    if (notifBusy) return;
+    setNotifBusy(true);
+    setNotifFeedback(null);
+    try {
+      const granted = await requestNotificationPermission();
+      setNotifPermission(granted ? 'granted' : 'denied');
+      if (!granted) {
+        setNotifFeedback({
+          kind: 'error',
+          text: 'Notifications are blocked by the system. Enable them for Varta in device settings.',
+        });
+        return;
+      }
+      await showLocalNotification('Varta', 'Notifications are working 🎉', {
+        peerId: userId,
+      });
+      setNotifFeedback({ kind: 'success', text: 'Test notification sent.' });
+    } catch {
+      setNotifFeedback({ kind: 'error', text: 'Could not send a test notification.' });
+    } finally {
+      setNotifBusy(false);
+    }
+  }
+
+  /* --------------------------------- Privacy -------------------------------- */
+
+  async function updatePrivacy(patch: ProfilePatch, successText: string) {
+    if (privacyBusy || !userId) return;
+    setPrivacyBusy(true);
+    setPrivacyFeedback(null);
+    try {
+      const updated = await updateProfile(patch);
+      setProfile(updated);
+      setPrivacyFeedback({ kind: 'success', text: successText });
+    } catch (unexpected) {
+      setPrivacyFeedback({
+        kind: 'error',
+        text: unexpected instanceof Error ? unexpected.message : 'Could not update privacy.',
+      });
+    } finally {
+      setPrivacyBusy(false);
+    }
+  }
+
+  function toggleAvatarVisibility() {
+    const next: AvatarVisibility =
+      (profile?.avatar_visibility ?? 'everyone') === 'everyone' ? 'nobody' : 'everyone';
+    void updatePrivacy(
+      { avatar_visibility: next },
+      next === 'everyone'
+        ? 'Your profile photo is visible to everyone (except your exceptions).'
+        : 'Your profile photo is hidden from everyone (except your exceptions).',
+    );
+  }
+
+  function toggleHideEmail() {
+    const next = !(profile?.hide_email ?? true);
+    void updatePrivacy(
+      { hide_email: next },
+      next
+        ? 'Your email is now hidden from other users.'
+        : 'Your email is now visible to other users.',
+    );
+  }
+
+  function toggleBlueTicks() {
+    const next = !(profile?.blue_ticks ?? true);
+    void updatePrivacy(
+      { blue_ticks: next },
+      next
+        ? 'Blue ticks are on — read receipts are shared and shown.'
+        : 'Blue ticks are off — others will not see when you read their messages, and you will not see theirs.',
+    );
+  }
+
+  async function openExceptionsModal() {
+    setExceptionsVisible(true);
+    setExceptionSearch('');
+    setSelectedExceptions(profile?.avatar_exceptions ?? []);
+    if (!userId) return;
+    setExceptionsLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('profile_directory')
+        .select('*')
+        .neq('id', userId)
+        .order('display_name', { ascending: true });
+      if (error) throw error;
+      setExceptionProfiles((data ?? []) as Profile[]);
+    } catch (unexpected) {
+      showAlert(
+        'Could not load people',
+        unexpected instanceof Error ? unexpected.message : 'Please try again.',
+      );
+    } finally {
+      setExceptionsLoading(false);
+    }
+  }
+
+  function toggleException(id: string) {
+    setSelectedExceptions((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  }
+
+  async function saveExceptions() {
+    if (exceptionsSaving) return;
+    setExceptionsSaving(true);
+    try {
+      const updated = await updateProfile({ avatar_exceptions: selectedExceptions });
+      setProfile(updated);
+      setExceptionsVisible(false);
+      setPrivacyFeedback({ kind: 'success', text: 'Profile photo exceptions saved.' });
+    } catch (unexpected) {
+      showAlert(
+        'Could not save exceptions',
+        unexpected instanceof Error ? unexpected.message : 'Please try again.',
+      );
+    } finally {
+      setExceptionsSaving(false);
+    }
+  }
+
+  async function openBlockedModal() {
+    setBlockedVisible(true);
+    if (!userId) return;
+    setBlockedLoading(true);
+    try {
+      const ids = await fetchMyBlockedIds(userId);
+      setBlockedIds(ids);
+      if (ids.length === 0) {
+        setBlockedProfiles([]);
+        return;
+      }
+      const result = await withProfileSource((table) =>
+        supabase.from(table).select('*').in('id', ids),
+      );
+      if (!result.error && result.data) setBlockedProfiles(result.data as Profile[]);
+    } catch {
+      // Keep whatever local list we already have.
+    } finally {
+      setBlockedLoading(false);
+    }
+  }
+
+  function confirmedUnblock(item: Profile) {
+    const name = profileDisplayName(item);
+    confirmAction({
+      title: `Unblock ${name}?`,
+      message: `${name} will be able to message and call you again.`,
+      confirmText: 'Unblock',
+      destructive: true,
+      onConfirm: () => { void doUnblock(item); },
+    });
+  }
+
+  async function doUnblock(item: Profile) {
+    if (!userId || unblockingId) return;
+    setUnblockingId(item.id);
+    try {
+      await unblockPeer(userId, item.id);
+      setBlockedIds((prev) => prev.filter((id) => id !== item.id));
+      setBlockedProfiles((prev) => prev.filter((p) => p.id !== item.id));
+      showToast(`${profileDisplayName(item)} unblocked.`, 'success', 'Done');
+    } catch (unexpected) {
+      showAlert(
+        'Could not unblock user',
+        unexpected instanceof Error ? unexpected.message : 'Please try again.',
+      );
+    } finally {
+      setUnblockingId(null);
+    }
+  }
+
+  /* --------------------------------- Account -------------------------------- */
+
   function confirmLogout() {
     confirmAction({
       title: 'Log out',
@@ -263,11 +583,81 @@ export default function SettingsScreen() {
     });
   }
 
+  function confirmDeleteAccount() {
+    if (deleteBusy) return;
+    confirmAction({
+      title: 'Delete account?',
+      message:
+        'Warning: all your data will be permanently lost — your profile, profile photo, messages, media, call history and settings. This action cannot be undone.',
+      confirmText: 'Delete everything',
+      destructive: true,
+      onConfirm: () => {
+        void performDeleteAccount();
+      },
+    });
+  }
+
+  async function performDeleteAccount() {
+    if (deleteBusy) return;
+    setDeleteBusy(true);
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) throw new Error('You are not signed in.');
+
+      const { error } = await supabase.functions.invoke('delete-account', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (error) {
+        let message = error.message || 'Could not delete your account.';
+        const context = (error as { context?: Response }).context;
+        if (context && typeof context.json === 'function') {
+          try {
+            const body = (await context.clone().json()) as { error?: string };
+            if (body?.error) message = body.error;
+          } catch {
+            // Keep the SDK error message.
+          }
+        }
+        const hint = /Failed to send a request|not found|404/i.test(message)
+          ? ' Make sure the delete-account Edge Function is deployed.'
+          : '';
+        throw new Error(`${message}${hint}`);
+      }
+
+      await unregisterPushToken();
+      await supabase.auth.signOut().catch(() => {});
+    } catch (unexpected) {
+      showAlert(
+        'Could not delete account',
+        unexpected instanceof Error ? unexpected.message : 'Please try again.',
+      );
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
+  const filteredExceptionProfiles = useMemo(() => {
+    const query = exceptionSearch.trim().toLowerCase();
+    if (!query) return exceptionProfiles;
+    return exceptionProfiles.filter((item) =>
+      profileDisplayName(item).toLowerCase().includes(query),
+    );
+  }, [exceptionProfiles, exceptionSearch]);
+
   const avatarSize = Math.min(104, Math.max(84, Math.round(width * 0.25)));
   const effectiveName = displayName.trim() || profileDisplayName(profile);
   const nameChanged = displayName.trim() !== (profile?.display_name ?? '').trim();
   const canSaveName = nameChanged && !nameBusy;
   const version = Constants.expoConfig?.version ?? '1.0.0';
+
+  const avatarVisible = (profile?.avatar_visibility ?? 'everyone') === 'everyone';
+  const hideEmail = profile?.hide_email ?? true;
+  const blueTicks = profile?.blue_ticks ?? true;
+  const notificationsEnabled = profile?.notifications_enabled ?? true;
+  const exceptionsCount = profile?.avatar_exceptions?.length ?? 0;
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
@@ -290,7 +680,7 @@ export default function SettingsScreen() {
           <View style={[styles.content, { maxWidth: contentMaxWidth }]}>
             <View style={styles.header}>
               <Text style={styles.title}>Settings</Text>
-              <Text style={styles.subtitle}>Profile, appearance & account</Text>
+              <Text style={styles.subtitle}>Profile, themes, privacy & account</Text>
             </View>
 
             {loading && !profile ? (
@@ -315,6 +705,7 @@ export default function SettingsScreen() {
               </View>
             ) : (
               <>
+                {/* ------------------------------ Profile ------------------------------ */}
                 <Text style={styles.sectionLabel}>Profile</Text>
                 <View style={styles.card}>
                   <View style={styles.avatarArea}>
@@ -494,29 +885,340 @@ export default function SettingsScreen() {
                   </View>
                 </View>
 
-                <Text style={styles.sectionLabel}>Appearance</Text>
+                {/* ----------------------------- Appearance ---------------------------- */}
+                <Text style={styles.sectionLabel}>Appearance · Dark themes</Text>
                 <View style={styles.card}>
                   <View style={styles.settingRow}>
                     <View style={styles.settingIcon}>
-                      <Ionicons name="moon" size={20} color={colors.primaryText} />
+                      <Ionicons name="color-palette-outline" size={20} color={colors.primaryText} />
                     </View>
                     <View style={styles.settingText}>
-                      <View style={styles.settingTitleRow}>
-                        <Text style={styles.settingTitle}>AMOLED Dark</Text>
-                        <View style={styles.activeBadge}>
-                          <Text style={styles.activeBadgeText}>On</Text>
-                        </View>
-                      </View>
+                      <Text style={styles.settingTitle}>Choose a dark theme</Text>
                       <Text style={styles.settingDescription}>
-                        True black backgrounds with a violet accent — easy on the eyes and saves
-                        battery on OLED screens.
+                        Tap a theme to apply it instantly. Saved on this device.
                       </Text>
                     </View>
                   </View>
+
+                  <View style={styles.themeGrid}>
+                    {themes.map((theme) => {
+                      const active = theme.id === themeId;
+                      return (
+                        <Pressable
+                          key={theme.id}
+                          style={({ pressed }) => [
+                            styles.themeCard,
+                            active && styles.themeCardActive,
+                            pressed && styles.pressed,
+                          ]}
+                          onPress={() => void setTheme(theme.id)}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          accessibilityLabel={`${theme.name} theme`}
+                        >
+                          <View style={styles.themeCardTop}>
+                            <View
+                              style={[
+                                styles.themePreview,
+                                { backgroundColor: theme.colors.background, borderColor: theme.colors.border },
+                              ]}
+                            >
+                              <View
+                                style={[
+                                  styles.themePreviewBubble,
+                                  { backgroundColor: theme.colors.ownBubble },
+                                ]}
+                              />
+                              <View
+                                style={[
+                                  styles.themePreviewBubbleSmall,
+                                  { backgroundColor: theme.colors.peerBubble },
+                                ]}
+                              />
+                              <View
+                                style={[
+                                  styles.themePreviewAccent,
+                                  { backgroundColor: theme.colors.primaryText },
+                                ]}
+                              />
+                            </View>
+                            {active ? (
+                              <View style={styles.themeCheck}>
+                                <Ionicons name="checkmark" size={14} color={colors.textOnPrimary} />
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text style={styles.themeName} numberOfLines={1}>
+                            {theme.name}
+                          </Text>
+                          <Text style={styles.themeDescription} numberOfLines={2}>
+                            {theme.description}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 </View>
 
+                {/* ---------------------------- Notifications -------------------------- */}
+                <Text style={styles.sectionLabel}>Notifications</Text>
+                <View style={styles.card}>
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingIcon}>
+                      <Ionicons name="notifications-outline" size={20} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Message notifications</Text>
+                      <Text style={styles.settingDescription}>
+                        Get notified when you send a message and when someone messages you.
+                        Turn off to silence all message alerts.
+                      </Text>
+                    </View>
+                    <Switch
+                      value={notificationsEnabled}
+                      onValueChange={(value) => void toggleNotifications(value)}
+                      disabled={notifBusy}
+                      trackColor={{ false: colors.surfaceRaised, true: colors.primary }}
+                      thumbColor={notificationsEnabled ? colors.textOnPrimary : colors.textMuted}
+                      accessibilityLabel="Toggle message notifications"
+                    />
+                  </View>
+
+                  <View style={styles.divider} />
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.inlineAction,
+                      notifBusy && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                    onPress={() => void sendTestNotification()}
+                    disabled={notifBusy}
+                    accessibilityRole="button"
+                  >
+                    <Ionicons name="paper-plane-outline" size={17} color={colors.primaryText} />
+                    <Text style={styles.inlineActionText}>
+                      {notifBusy ? 'Please wait…' : 'Send a test notification'}
+                    </Text>
+                  </Pressable>
+
+                  <Text style={styles.permissionHint}>
+                    System permission: {notifPermission}
+                    {notificationsEnabled ? ' · enabled in app' : ' · disabled in app'}
+                  </Text>
+
+                  {notifFeedback ? (
+                    <View
+                      style={[
+                        styles.feedbackBox,
+                        notifFeedback.kind === 'error'
+                          ? styles.feedbackError
+                          : styles.feedbackSuccess,
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          notifFeedback.kind === 'error'
+                            ? 'alert-circle-outline'
+                            : 'checkmark-circle-outline'
+                        }
+                        size={17}
+                        color={notifFeedback.kind === 'error' ? colors.danger : colors.success}
+                      />
+                      <Text
+                        style={[
+                          styles.feedbackText,
+                          notifFeedback.kind === 'error'
+                            ? styles.feedbackTextError
+                            : styles.feedbackTextSuccess,
+                        ]}
+                      >
+                        {notifFeedback.text}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                {/* ------------------------------ Privacy ------------------------------ */}
+                <Text style={styles.sectionLabel}>Privacy</Text>
+                <View style={styles.card}>
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingIcon}>
+                      <Ionicons name="eye-outline" size={20} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Show my profile photo</Text>
+                      <Text style={styles.settingDescription}>
+                        {avatarVisible
+                          ? 'Everyone can see your photo, except the people you exclude below.'
+                          : 'Your photo is hidden. Only the people you allow below can see it.'}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={avatarVisible}
+                      onValueChange={toggleAvatarVisibility}
+                      disabled={privacyBusy}
+                      trackColor={{ false: colors.surfaceRaised, true: colors.primary }}
+                      thumbColor={avatarVisible ? colors.textOnPrimary : colors.textMuted}
+                      accessibilityLabel="Toggle who can see your profile photo"
+                    />
+                  </View>
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.settingRowButton,
+                      privacyBusy && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                    onPress={() => void openExceptionsModal()}
+                    disabled={privacyBusy}
+                    accessibilityRole="button"
+                    accessibilityLabel="Manage profile photo exceptions"
+                  >
+                    <View style={[styles.settingIcon, styles.settingIconSmall]}>
+                      <Ionicons name="people-outline" size={18} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>
+                        {avatarVisible ? 'Hide photo from…' : 'Show photo only to…'}
+                      </Text>
+                      <Text style={styles.settingDescription}>
+                        {exceptionsCount > 0
+                          ? `${exceptionsCount} ${exceptionsCount === 1 ? 'person selected' : 'people selected'}`
+                          : 'No one selected yet'}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                  </Pressable>
+
+                  <View style={styles.divider} />
+
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingIcon}>
+                      <Ionicons name="mail-outline" size={20} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Hide my email</Text>
+                      <Text style={styles.settingDescription}>
+                        Other users only see your display name. Your email stays private unless you
+                        turn this off.
+                      </Text>
+                    </View>
+                    <Switch
+                      value={hideEmail}
+                      onValueChange={toggleHideEmail}
+                      disabled={privacyBusy}
+                      trackColor={{ false: colors.surfaceRaised, true: colors.primary }}
+                      thumbColor={hideEmail ? colors.textOnPrimary : colors.textMuted}
+                      accessibilityLabel="Toggle hide email"
+                    />
+                  </View>
+
+                  <View style={styles.divider} />
+
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingIcon}>
+                      <Ionicons name="checkmark-done" size={20} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Blue ticks</Text>
+                      <Text style={styles.settingDescription}>
+                        {blueTicks
+                          ? 'On — read receipts are shared. Others see blue ticks when you read their messages.'
+                          : 'Off — others will not see when you read their messages, and you will not see their blue ticks.'}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={blueTicks}
+                      onValueChange={toggleBlueTicks}
+                      disabled={privacyBusy}
+                      trackColor={{ false: colors.surfaceRaised, true: colors.primary }}
+                      thumbColor={blueTicks ? colors.textOnPrimary : colors.textMuted}
+                      accessibilityLabel="Toggle blue ticks"
+                    />
+                  </View>
+
+                  <View style={styles.divider} />
+
+                  <Pressable
+                    style={({ pressed }) => [styles.settingRowButton, pressed && styles.pressed]}
+                    onPress={() => void openBlockedModal()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Manage blocked contacts"
+                  >
+                    <View style={[styles.settingIcon, styles.settingIconSmall]}>
+                      <Ionicons name="ban-outline" size={18} color={colors.danger} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Blocked contacts</Text>
+                      <Text style={styles.settingDescription}>
+                        {blockedIds.length > 0
+                          ? `${blockedIds.length} ${blockedIds.length === 1 ? 'person' : 'people'} blocked · tap to manage or unblock`
+                          : 'No blocked contacts'}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                  </Pressable>
+
+                  {privacyFeedback ? (
+                    <View
+                      style={[
+                        styles.feedbackBox,
+                        privacyFeedback.kind === 'error'
+                          ? styles.feedbackError
+                          : styles.feedbackSuccess,
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          privacyFeedback.kind === 'error'
+                            ? 'alert-circle-outline'
+                            : 'checkmark-circle-outline'
+                        }
+                        size={17}
+                        color={privacyFeedback.kind === 'error' ? colors.danger : colors.success}
+                      />
+                      <Text
+                        style={[
+                          styles.feedbackText,
+                          privacyFeedback.kind === 'error'
+                            ? styles.feedbackTextError
+                            : styles.feedbackTextSuccess,
+                        ]}
+                      >
+                        {privacyFeedback.text}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                {/* ------------------------------ Account ------------------------------ */}
                 <Text style={styles.sectionLabel}>Account</Text>
                 <View style={styles.card}>
+                  {isAdmin ? (
+                    <>
+                      <Pressable
+                        style={({ pressed }) => [styles.settingRow, pressed && styles.pressed]}
+                        onPress={() => router.push('/admin')}
+                        accessibilityRole="button"
+                        accessibilityLabel="Open admin panel"
+                      >
+                        <View style={styles.settingIcon}>
+                          <Ionicons name="shield-checkmark-outline" size={20} color={colors.primaryText} />
+                        </View>
+                        <View style={styles.settingText}>
+                          <Text style={styles.settingTitle}>Admin panel</Text>
+                          <Text style={styles.settingDescription}>
+                            Manage users, bans, password resets and admin access.
+                          </Text>
+                        </View>
+                        <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                      </Pressable>
+
+                      <View style={styles.divider} />
+                    </>
+                  ) : null}
+
                   <View style={styles.settingRow}>
                     <View style={styles.settingIcon}>
                       <Ionicons name="mail-outline" size={20} color={colors.primaryText} />
@@ -526,8 +1228,40 @@ export default function SettingsScreen() {
                       <Text style={styles.accountValue} numberOfLines={1}>
                         {email || profile?.email || '—'}
                       </Text>
+                      <Text style={styles.settingDescription}>
+                        Only you can see this. Others see your display name.
+                      </Text>
                     </View>
                   </View>
+
+                  <View style={styles.divider} />
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.logoutRow,
+                      (deleteBusy || !userId) && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                    onPress={confirmDeleteAccount}
+                    disabled={deleteBusy || !userId}
+                    accessibilityRole="button"
+                    accessibilityLabel="Delete account"
+                  >
+                    <View style={[styles.settingIcon, styles.dangerIcon]}>
+                      {deleteBusy ? (
+                        <ActivityIndicator size="small" color={colors.danger} />
+                      ) : (
+                        <Ionicons name="trash-outline" size={20} color={colors.danger} />
+                      )}
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.logoutText}>Delete account</Text>
+                      <Text style={styles.settingDescription}>
+                        All your data will be permanently lost.
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color={colors.danger} />
+                  </Pressable>
 
                   <View style={styles.divider} />
 
@@ -551,11 +1285,229 @@ export default function SettingsScreen() {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Profile photo exceptions picker */}
+      <Modal
+        visible={exceptionsVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setExceptionsVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <Pressable
+            style={styles.modalBackdrop}
+            onPress={() => setExceptionsVisible(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close exceptions"
+          />
+          <View style={styles.modalSheet}>
+            <View style={styles.modalHandle} />
+            <View style={styles.modalHeader}>
+              <View style={styles.modalHeaderText}>
+                <Text style={styles.modalTitle}>Profile photo exceptions</Text>
+                <Text style={styles.modalSubtitle}>
+                  {avatarVisible
+                    ? 'Choose people who should NOT see your profile photo.'
+                    : 'Choose people who CAN see your profile photo.'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setExceptionsVisible(false)}
+                style={({ pressed }) => [styles.modalClose, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={20} color={colors.text} />
+              </Pressable>
+            </View>
+
+            <View style={styles.inputRow}>
+              <Ionicons name="search" size={17} color={colors.textMuted} />
+              <TextInput
+                style={styles.input}
+                value={exceptionSearch}
+                onChangeText={setExceptionSearch}
+                placeholder="Search people…"
+                placeholderTextColor={colors.textMuted}
+                autoCorrect={false}
+                selectionColor={colors.primaryText}
+                cursorColor={colors.primaryText}
+                keyboardAppearance="dark"
+              />
+            </View>
+
+            <ScrollView
+              style={styles.modalList}
+              contentContainerStyle={styles.modalListContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              {exceptionsLoading ? (
+                <View style={styles.modalCenter}>
+                  <ActivityIndicator color={colors.primaryText} />
+                  <Text style={styles.centerText}>Loading people…</Text>
+                </View>
+              ) : filteredExceptionProfiles.length === 0 ? (
+                <View style={styles.modalCenter}>
+                  <Text style={styles.centerText}>
+                    {exceptionProfiles.length === 0
+                      ? 'No other users yet.'
+                      : 'No one matches your search.'}
+                  </Text>
+                </View>
+              ) : (
+                filteredExceptionProfiles.map((item) => {
+                  const name = profileDisplayName(item);
+                  const selected = selectedExceptions.includes(item.id);
+                  return (
+                    <Pressable
+                      key={item.id}
+                      style={({ pressed }) => [
+                        styles.exceptionRow,
+                        selected && styles.exceptionRowSelected,
+                        pressed && styles.pressed,
+                      ]}
+                      onPress={() => toggleException(item.id)}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: selected }}
+                      accessibilityLabel={`${name}`}
+                    >
+                      <Avatar name={name} uri={visibleAvatarUri(userId, item)} size={40} />
+                      <Text style={styles.exceptionName} numberOfLines={1}>
+                        {name}
+                      </Text>
+                      <View style={[styles.checkbox, selected && styles.checkboxChecked]}>
+                        {selected ? (
+                          <Ionicons name="checkmark" size={15} color={colors.textOnPrimary} />
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            <View style={styles.modalFooter}>
+              <Pressable
+                style={({ pressed }) => [styles.modalCancelButton, pressed && styles.pressed]}
+                onPress={() => setExceptionsVisible(false)}
+                accessibilityRole="button"
+              >
+                <Text style={styles.modalCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.modalSaveButton,
+                  exceptionsSaving && styles.disabled,
+                  pressed && styles.pressed,
+                ]}
+                onPress={() => void saveExceptions()}
+                disabled={exceptionsSaving}
+                accessibilityRole="button"
+              >
+                {exceptionsSaving ? (
+                  <ActivityIndicator size="small" color={colors.textOnPrimary} />
+                ) : (
+                  <Text style={styles.modalSaveText}>
+                    Save ({selectedExceptions.length})
+                  </Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Blocked contacts */}
+      <Modal
+        visible={blockedVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setBlockedVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <Pressable
+            style={styles.modalBackdrop}
+            onPress={() => setBlockedVisible(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close blocked contacts"
+          />
+          <View style={styles.modalSheet}>
+            <View style={styles.modalHandle} />
+            <View style={styles.modalHeader}>
+              <View style={styles.modalHeaderText}>
+                <Text style={styles.modalTitle}>Blocked contacts</Text>
+                <Text style={styles.modalSubtitle}>
+                  Unblock someone to allow messages and calls again.
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setBlockedVisible(false)}
+                style={({ pressed }) => [styles.modalClose, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={20} color={colors.text} />
+              </Pressable>
+            </View>
+
+            <ScrollView
+              style={styles.modalList}
+              contentContainerStyle={styles.modalListContent}
+              showsVerticalScrollIndicator={false}
+            >
+              {blockedLoading ? (
+                <View style={styles.modalCenter}>
+                  <ActivityIndicator color={colors.primaryText} />
+                  <Text style={styles.centerText}>Loading blocked contacts…</Text>
+                </View>
+              ) : blockedProfiles.length === 0 ? (
+                <View style={styles.modalCenter}>
+                  <Text style={styles.centerText}>
+                    {blockedIds.length === 0
+                      ? 'You have not blocked anyone.'
+                      : 'Blocked profiles are no longer available.'}
+                  </Text>
+                </View>
+              ) : (
+                blockedProfiles.map((item) => {
+                  const name = profileDisplayName(item);
+                  return (
+                    <View key={item.id} style={styles.exceptionRow}>
+                      <Avatar name={name} uri={visibleAvatarUri(userId, item)} size={40} />
+                      <Text style={styles.exceptionName} numberOfLines={1}>
+                        {name}
+                      </Text>
+                      <Pressable
+                        onPress={() => confirmedUnblock(item)}
+                        disabled={unblockingId === item.id}
+                        style={({ pressed }) => [styles.settingRowButton, pressed && styles.pressed]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Unblock ${name}`}
+                      >
+                        {unblockingId === item.id ? (
+                          <ActivityIndicator size="small" color={colors.danger} />
+                        ) : (
+                          <Text style={styles.blockedUnblockText}>Unblock</Text>
+                        )}
+                      </Pressable>
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   safeArea: {
     flex: 1,
     backgroundColor: colors.background,
@@ -768,7 +1720,7 @@ const styles = StyleSheet.create({
     color: colors.success,
   },
   divider: {
-    height: StyleSheet.hairlineWidth,
+    height: 1,
     backgroundColor: colors.border,
     marginVertical: 16,
   },
@@ -835,6 +1787,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
   },
+  settingRowButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 14,
+    paddingVertical: 4,
+  },
   settingIcon: {
     width: 40,
     height: 40,
@@ -842,6 +1801,11 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  settingIconSmall: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.sm,
   },
   dangerIcon: {
     backgroundColor: colors.dangerSoft,
@@ -870,18 +1834,91 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     color: colors.textMuted,
   },
-  activeBadge: {
-    paddingHorizontal: 10,
+  inlineAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: colors.primarySoft,
+  },
+  inlineActionText: {
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: colors.primaryText,
+  },
+  permissionHint: {
+    marginTop: 8,
+    fontSize: 11.5,
+    color: colors.textMuted,
+    textTransform: 'capitalize',
+  },
+  themeGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 14,
+  },
+  themeCard: {
+    width: '47%',
+    flexGrow: 1,
+    padding: 12,
+    borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
+    backgroundColor: colors.background,
+    gap: 4,
   },
-  activeBadgeText: {
-    fontSize: 11,
+  themeCardActive: {
+    borderColor: colors.primaryText,
+    backgroundColor: colors.primarySoft,
+  },
+  themeCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  themePreview: {
+    width: 62,
+    height: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 5,
+    justifyContent: 'space-between',
+  },
+  themePreviewBubble: {
+    alignSelf: 'flex-end',
+    width: 26,
+    height: 8,
+    borderRadius: 4,
+  },
+  themePreviewBubbleSmall: {
+    alignSelf: 'flex-start',
+    width: 20,
+    height: 7,
+    borderRadius: 4,
+  },
+  themePreviewAccent: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  themeCheck: {
+    width: 22,
+    height: 22,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  themeName: {
+    fontSize: 13.5,
     fontWeight: '700',
-    color: colors.primaryText,
+    color: colors.text,
+  },
+  themeDescription: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    color: colors.textMuted,
   },
   logoutRow: {
     flexDirection: 'row',
@@ -907,4 +1944,149 @@ const styles = StyleSheet.create({
   disabled: {
     opacity: 0.45,
   },
-});
+  /* ------------------------------- Modal styles ------------------------------ */
+  modalOverlay: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+  },
+  modalBackdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  modalSheet: {
+    maxHeight: '84%',
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 20,
+    gap: 12,
+  },
+  modalHandle: {
+    alignSelf: 'center',
+    width: 42,
+    height: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.border,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  modalHeaderText: {
+    flex: 1,
+    gap: 3,
+  },
+  modalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  modalSubtitle: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    color: colors.textMuted,
+  },
+  modalClose: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalList: {
+    flexGrow: 0,
+    maxHeight: 340,
+  },
+  modalListContent: {
+    gap: 8,
+    paddingBottom: 4,
+  },
+  modalCenter: {
+    alignItems: 'center',
+    paddingVertical: 28,
+    gap: 8,
+  },
+  exceptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    padding: 10,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+  },
+  exceptionRowSelected: {
+    borderColor: colors.primaryText,
+    backgroundColor: colors.primarySoft,
+  },
+  exceptionName: {
+    flex: 1,
+    fontSize: 14.5,
+    fontWeight: '600',
+    color: colors.text,
+  },
+  blockedUnblockText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.danger,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  checkbox: {
+    width: 24,
+    height: 24,
+    borderRadius: 7,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkboxChecked: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  modalFooter: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 2,
+  },
+  modalCancelButton: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalCancelText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  modalSaveButton: {
+    flex: 1.4,
+    minHeight: 46,
+    borderRadius: radius.md,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalSaveText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textOnPrimary,
+  },
+}));

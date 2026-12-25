@@ -1,33 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Avatar } from '../../components/Avatar';
+import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
+import { ProfilePhotoModal } from '../../components/ProfilePhotoModal';
 import { showAlert, confirmAction } from '../../lib/alert';
-import { saveChatPrefs, readChatPrefs, isMessageHiddenForMe } from '../../lib/chatPrefs';
+import { blockPeer, fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
+import { clearChatForPeer, readChatPrefs, isMessageHiddenForMe } from '../../lib/chatPrefs';
 import { markMessagesDelivered } from '../../lib/chatService';
 import { formatListTime, messagePreview, profileDisplayName } from '../../lib/format';
+import { visibleAvatarUri } from '../../lib/privacy';
+import { withProfileSource } from '../../lib/profiles';
 import { useResponsiveLayout } from '../../lib/layout';
 import { supabase } from '../../lib/supabase';
-import { colors, radius } from '../../lib/theme';
+import { colors, radius, createThemedStyles } from '../../lib/theme';
 import { showToast } from '../../lib/toast';
 import type { Message, Profile } from '../../lib/types';
+import { useTheme } from '../../lib/ThemeContext';
 
 type ChatUser = Profile & { lastMessage: Message | null };
 
 export default function UsersScreen() {
+  useTheme();
   const router = useRouter();
   const { isCompact, horizontalPadding } = useResponsiveLayout();
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [currentUserEmail, setCurrentUserEmail] = useState('');
   const [currentProfile, setCurrentProfile] = useState<Profile | null>(null);
+  const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [users, setUsers] = useState<ChatUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [typingPeers, setTypingPeers] = useState<Record<string, boolean>>({});
-  const [deletingPeerId, setDeletingPeerId] = useState<string | null>(null);
+  const [blockedIds, setBlockedIds] = useState<string[]>([]);
+  const [optionsUser, setOptionsUser] = useState<ChatUser | null>(null);
+  const [busyPeerId, setBusyPeerId] = useState<string | null>(null);
   const hasLoadedRef = useRef(false);
   const typingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -39,24 +48,29 @@ export default function UsersScreen() {
       const user = session?.user;
       if (!user) { setUsers([]); return; }
       setCurrentUserId(user.id);
-      setCurrentUserEmail(user.email ?? '');
       const prefs = readChatPrefs(user);
-      const [ownProfileResult, profilesResult, messagesResult] = await Promise.all([
-        supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
-        supabase.from('profiles').select('*').neq('id', user.id).order('display_name', { ascending: true }),
+      const [ownProfileResult, profilesResult, messagesResult, myBlocks] = await Promise.all([
+        withProfileSource((table) => supabase.from(table).select('*').eq('id', user.id).maybeSingle()),
+        withProfileSource((table) => supabase.from(table).select('*').neq('id', user.id).order('display_name', { ascending: true })),
         supabase.from('messages').select('*').or(`sender_id.eq.${user.id},receiver_id.eq.${user.id}`).order('created_at', { ascending: false }).limit(200),
+        fetchMyBlockedIds(user.id),
       ]);
       if (ownProfileResult.error) throw ownProfileResult.error;
       if (profilesResult.error) throw profilesResult.error;
       if (messagesResult.error) throw messagesResult.error;
       setCurrentProfile((ownProfileResult.data as Profile | null) ?? null);
+      setBlockedIds(myBlocks);
+      const blockedSet = new Set(myBlocks);
       const lastByPeer = new Map<string, Message>();
       for (const message of (messagesResult.data ?? []) as Message[]) {
         const peerId = message.sender_id === user.id ? message.receiver_id : message.sender_id;
+        if (blockedSet.has(peerId)) continue;
         if (isMessageHiddenForMe(message, peerId, prefs)) continue;
         if (!lastByPeer.has(peerId)) lastByPeer.set(peerId, message);
       }
-      const list: ChatUser[] = ((profilesResult.data ?? []) as Profile[]).map((profile) => ({ ...profile, lastMessage: lastByPeer.get(profile.id) ?? null }));
+      const list: ChatUser[] = ((profilesResult.data ?? []) as Profile[])
+        .filter((profile) => !blockedSet.has(profile.id))
+        .map((profile) => ({ ...profile, lastMessage: lastByPeer.get(profile.id) ?? null }));
       setUsers(list);
       hasLoadedRef.current = true;
 
@@ -65,7 +79,11 @@ export default function UsersScreen() {
       if (AppState.currentState === 'active') {
         const pendingPeers = new Set<string>();
         for (const message of (messagesResult.data ?? []) as Message[]) {
-          if (message.receiver_id === user.id && message.status === 'sent') {
+          if (
+            message.receiver_id === user.id &&
+            message.status === 'sent' &&
+            !blockedSet.has(message.sender_id)
+          ) {
             pendingPeers.add(message.sender_id);
           }
         }
@@ -129,6 +147,7 @@ export default function UsersScreen() {
         (payload) => {
           if (!active) return;
           const incoming = payload.new as Message;
+          if (blockedIds.includes(incoming.sender_id)) return;
           setUsers((prev) =>
             prev.map((user) =>
               user.id === incoming.sender_id ? { ...user, lastMessage: incoming } : user,
@@ -163,7 +182,7 @@ export default function UsersScreen() {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [currentUserId]);
+  }, [currentUserId, blockedIds]);
 
   const handleRefresh = useCallback(() => { setRefreshing(true); void load(false); }, [load]);
   function openChat(user: ChatUser) { router.push({ pathname: '/chat/[userId]', params: { userId: user.id } }); }
@@ -180,30 +199,94 @@ export default function UsersScreen() {
   }
 
   async function deleteChat(user: ChatUser) {
-    if (!currentUserId || deletingPeerId) return;
-    setDeletingPeerId(user.id);
+    if (!currentUserId || busyPeerId) return;
+    setBusyPeerId(user.id);
     try {
       const { data } = await supabase.auth.getSession();
       const prefs = readChatPrefs(data.session?.user);
-      await saveChatPrefs({ ...prefs, clears: { ...prefs.clears, [user.id]: new Date().toISOString() } });
+      await clearChatForPeer(prefs, user.id);
       setUsers((prev) => prev.map((item) => (item.id === user.id ? { ...item, lastMessage: null } : item)));
       const timer = typingTimersRef.current.get(user.id);
       if (timer) { clearTimeout(timer); typingTimersRef.current.delete(user.id); }
       setTypingPeers((prev) => { if (!prev[user.id]) return prev; const next = { ...prev }; delete next[user.id]; return next; });
-      showToast('Chat cleared for you only.', 'success', 'Done');
+      showToast('Chat cleared. New messages will start a fresh chat.', 'success', 'Done');
     } catch (unexpected) {
       showAlert('Could not clear chat', unexpected instanceof Error ? unexpected.message : 'Please try again.');
-    } finally { setDeletingPeerId(null); }
+    } finally { setBusyPeerId(null); }
   }
 
-  const myName = currentProfile ? profileDisplayName(currentProfile) : currentUserEmail ? currentUserEmail.split('@')[0] : 'You';
+  function promptBlockUser(user: ChatUser) {
+    const name = profileDisplayName(user);
+    const isBlocked = blockedIds.includes(user.id);
+    confirmAction({
+      title: isBlocked ? `Unblock ${name}?` : `Block ${name}?`,
+      message: isBlocked
+        ? `${name} will be able to message and call you again.`
+        : `Blocked contacts can't send you messages or call you, and this chat will be hidden from your list. You can unblock them anytime from Settings → Blocked contacts.`,
+      confirmText: isBlocked ? 'Unblock' : 'Block',
+      destructive: !isBlocked,
+      onConfirm: () => { void toggleBlock(user); },
+    });
+  }
+
+  async function toggleBlock(user: ChatUser) {
+    if (!currentUserId || busyPeerId) return;
+    const shouldBlock = !blockedIds.includes(user.id);
+    setBusyPeerId(user.id);
+    const name = profileDisplayName(user);
+    try {
+      if (shouldBlock) {
+        await blockPeer(currentUserId, user.id);
+        setBlockedIds((prev) => Array.from(new Set([...prev, user.id])));
+        setUsers((prev) => prev.filter((item) => item.id !== user.id));
+        const timer = typingTimersRef.current.get(user.id);
+        if (timer) { clearTimeout(timer); typingTimersRef.current.delete(user.id); }
+        setTypingPeers((prev) => { if (!prev[user.id]) return prev; const next = { ...prev }; delete next[user.id]; return next; });
+        showToast(`${name} blocked.`, 'success', 'Done');
+      } else {
+        await unblockPeer(currentUserId, user.id);
+        setBlockedIds((prev) => prev.filter((id) => id !== user.id));
+        showToast(`${name} unblocked.`, 'success', 'Done');
+        void load(false);
+      }
+    } catch (unexpected) {
+      showAlert(shouldBlock ? 'Could not block user' : 'Could not unblock user', unexpected instanceof Error ? unexpected.message : 'Please try again.');
+    } finally {
+      setBusyPeerId(null);
+      setOptionsUser(null);
+    }
+  }
+
+  const options: ChatOptionItem[] = optionsUser
+    ? [
+        { key: 'profile', label: 'View contact', icon: 'person-outline', onPress: () => { setViewingProfile(optionsUser); setOptionsUser(null); } },
+        {
+          key: 'block',
+          label: blockedIds.includes(optionsUser.id)
+            ? `Unblock ${profileDisplayName(optionsUser)}`
+            : `Block ${profileDisplayName(optionsUser)}`,
+          icon: blockedIds.includes(optionsUser.id) ? 'checkmark-circle-outline' : 'ban-outline',
+          destructive: !blockedIds.includes(optionsUser.id),
+          onPress: () => { const target = optionsUser; setOptionsUser(null); promptBlockUser(target); },
+        },
+        {
+          key: 'clear',
+          label: 'Clear chat',
+          icon: 'trash-outline',
+          destructive: true,
+          onPress: () => { const target = optionsUser; setOptionsUser(null); promptDeleteChat(target); },
+        },
+      ]
+    : [];
+
+  const myName = currentProfile ? profileDisplayName(currentProfile) : 'You';
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
       <View style={[styles.header, { paddingHorizontal: horizontalPadding + 4 }]}>
         <View style={styles.headerText}>
           <Text style={styles.title}>Chats</Text>
-          <Text style={styles.subtitle} numberOfLines={1}>{currentUserEmail ? `Signed in as ${currentUserEmail}` : 'Real-time 1-on-1 messages'}</Text>
+          <Text style={styles.subtitle} numberOfLines={1}>Signed in as {myName}</Text>
         </View>
         <Pressable style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]} onPress={() => router.push('/(tabs)/settings')} accessibilityRole="button" accessibilityLabel="Open settings and profile" hitSlop={8}>
           <Avatar name={myName} uri={currentProfile?.avatar_url} size={44} />
@@ -232,10 +315,15 @@ export default function UsersScreen() {
             const preview = messagePreview(item.lastMessage);
             const showMediaIcon = !item.lastMessage?.content && item.lastMessage?.media_url != null;
             const isPeerTyping = Boolean(typingPeers[item.id]);
-            const isDeleting = deletingPeerId === item.id;
+            const isBusy = busyPeerId === item.id;
             return (
               <Pressable style={({ pressed }) => [styles.row, pressed && styles.rowPressed]} onPress={() => openChat(item)} onLongPress={() => promptDeleteChat(item)} delayLongPress={350} accessibilityRole="button" accessibilityLabel={`Chat with ${name}`}>
-                <Avatar name={name} uri={item.avatar_url} size={46} />
+                <Avatar
+                  name={name}
+                  uri={visibleAvatarUri(currentUserId, item)}
+                  size={46}
+                  onPress={() => setViewingProfile(item)}
+                />
                 <View style={styles.rowBody}>
                   <View style={styles.rowTop}>
                     <Text style={styles.name} numberOfLines={1}>{name}</Text>
@@ -249,8 +337,8 @@ export default function UsersScreen() {
                     )}
                   </View>
                 </View>
-                <Pressable onPress={() => promptDeleteChat(item)} disabled={isDeleting} hitSlop={10} style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]} accessibilityRole="button" accessibilityLabel={`Clear chat with ${name}`}>
-                  {isDeleting ? <ActivityIndicator size="small" color={colors.danger} /> : <Ionicons name="trash-outline" size={18} color={colors.textMuted} />}
+                <Pressable onPress={() => setOptionsUser(item)} disabled={isBusy} hitSlop={10} style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]} accessibilityRole="button" accessibilityLabel={`More options for ${name}`}>
+                  {isBusy ? <ActivityIndicator size="small" color={colors.textMuted} /> : <Ionicons name="ellipsis-vertical" size={20} color={colors.textMuted} />}
                 </Pressable>
               </Pressable>
             );
@@ -264,11 +352,22 @@ export default function UsersScreen() {
           }
         />
       )}
+      <ProfilePhotoModal
+        visible={viewingProfile != null}
+        profile={viewingProfile}
+        avatarUri={viewingProfile ? visibleAvatarUri(currentUserId, viewingProfile) : null}
+        onClose={() => setViewingProfile(null)}
+      />
+      <ChatOptionsSheet
+        visible={optionsUser != null}
+        options={options}
+        onClose={() => setOptionsUser(null)}
+      />
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   safeArea: { flex: 1, backgroundColor: colors.background },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 8, paddingBottom: 14, gap: 12 },
   headerText: { flex: 1 },
@@ -295,4 +394,4 @@ const styles = StyleSheet.create({
   preview: { flex: 1, fontSize: 13.5, color: colors.textMuted },
   previewTyping: { flex: 1, fontSize: 13.5, fontWeight: '700', color: colors.primaryText },
   deleteButton: { width: 34, height: 34, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
-});
+}));

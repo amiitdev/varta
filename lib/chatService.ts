@@ -110,7 +110,7 @@ export async function deleteMessageForEveryone(messageId: string): Promise<Messa
 /** True when the signed-in user may edit this message right now. */
 export function canEditMessage(message: UIMessage, currentUserId: string | null): boolean {
   if (!currentUserId || message.sender_id !== currentUserId) return false;
-  if (message.localState === 'sending' || message.localState === 'failed') return false;
+  if (message.localState) return false;
 
   const parsed = parseMessageContent(message.content);
   if (parsed.isDeleted || parsed.text.trim().length === 0) return false;

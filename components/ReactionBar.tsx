@@ -3,7 +3,8 @@ import { Ionicons } from '@expo/vector-icons';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { QUICK_REACTIONS } from '../lib/chatService';
 import { triggerLightHaptic } from '../lib/haptics';
-import { colors, radius } from '../lib/theme';
+import { colors, radius, createThemedStyles } from '../lib/theme';
+import { useTheme } from '../lib/ThemeContext';
 import type { ReactionMap } from '../lib/types';
 
 interface ReactionBarProps {
@@ -16,6 +17,7 @@ interface ReactionBarProps {
 
 /** Floating emoji pill bar shown above a long-pressed message bubble. */
 export function ReactionBar({ onSelect, reactions, currentUserId, style }: ReactionBarProps) {
+  useTheme();
   return (
     <View style={[styles.bar, style]} accessibilityRole="menu" accessibilityLabel="React to message">
       {QUICK_REACTIONS.map((emoji) => {
@@ -53,6 +55,7 @@ interface ReactionPillsProps {
 
 /** Compact reaction count pills overlapping the bottom edge of a message bubble. */
 export function ReactionPills({ reactions, currentUserId, onPress, style }: ReactionPillsProps) {
+  useTheme();
   const entries = Object.entries(reactions ?? {}).filter(
     ([emoji, users]) => emoji.length > 0 && Array.isArray(users) && users.length > 0,
   );
@@ -107,6 +110,7 @@ export function ReactionDetailsModal({
   onToggle,
   onClose,
 }: ReactionDetailsModalProps) {
+  useTheme();
   const entries = Object.entries(reactions ?? {}).filter(
     ([emoji, users]) => emoji.length > 0 && Array.isArray(users) && users.length > 0,
   );
@@ -172,7 +176,7 @@ export function ReactionDetailsModal({
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   pressed: {
     opacity: 0.65,
   },
@@ -337,4 +341,4 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.textMuted,
   },
-});
+}));

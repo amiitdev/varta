@@ -4,8 +4,10 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors } from '../../lib/theme';
+import { useTheme } from '../../lib/ThemeContext';
 
 export default function TabsLayout() {
+  useTheme();
   const insets = useSafeAreaInsets();
   const tabBarHeight = 62 + insets.bottom;
 
@@ -42,6 +44,19 @@ export default function TabsLayout() {
           tabBarIcon: ({ color, size, focused }) => (
             <Ionicons
               name={focused ? 'chatbubbles' : 'chatbubbles-outline'}
+              size={size}
+              color={typeof color === 'string' ? color : colors.primaryText}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="calls"
+        options={{
+          title: 'Calls',
+          tabBarIcon: ({ color, size, focused }) => (
+            <Ionicons
+              name={focused ? 'call' : 'call-outline'}
               size={size}
               color={typeof color === 'string' ? color : colors.primaryText}
             />

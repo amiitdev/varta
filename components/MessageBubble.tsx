@@ -6,7 +6,6 @@ import {
   PanResponder,
   Platform,
   Pressable,
-  StyleSheet,
   Text,
   Vibration,
   View,
@@ -19,7 +18,8 @@ import { parseMessageContent } from '../lib/messageContent';
 import { formatMessageTime } from '../lib/format';
 import { openExternalUrl, splitLinks } from '../lib/links';
 import { getCachedMediaUri, getExistingCachedMediaUri } from '../lib/mediaCache';
-import { colors, radius } from '../lib/theme';
+import { colors, radius, createThemedStyles } from '../lib/theme';
+import { useTheme } from '../lib/ThemeContext';
 import type { Message, MessageStatus, UIMessage } from '../lib/types';
 import { ReactionPills } from './ReactionBar';
 
@@ -38,6 +38,8 @@ export interface MessageBubbleProps {
   repliedMessage: Message | null;
   replyAuthorName: string;
   highlighted: boolean;
+  /** Hide blue read ticks when the current user turned blue ticks off. */
+  showBlueTicks?: boolean;
   onReply: (message: UIMessage) => void;
   onLongPress: (message: UIMessage, anchor?: MessageAnchor) => void;
   onReactionPress: (message: UIMessage, emoji: string) => void;
@@ -101,10 +103,16 @@ function isLocalUri(uri: string): boolean {
  * WhatsApp-style delivery ticks rendered on outgoing messages:
  * sent = single gray ✓, delivered = double gray ✓✓, read = double blue ✓✓.
  */
-export function MessageTicks({ status }: { status: MessageStatus | undefined }) {
+export function MessageTicks({
+  status,
+  showBlueTicks = true,
+}: {
+  status: MessageStatus | undefined;
+  showBlueTicks?: boolean;
+}) {
   const effective: MessageStatus = status ?? 'sent';
-  const isRead = effective === 'read';
-  const label = effective === 'read' ? 'Read' : effective === 'delivered' ? 'Delivered' : 'Sent';
+  const isRead = effective === 'read' && showBlueTicks;
+  const label = isRead ? 'Read' : effective === 'delivered' || effective === 'read' ? 'Delivered' : 'Sent';
 
   return (
     <Ionicons
@@ -125,12 +133,14 @@ export function MessageBubble({
   repliedMessage,
   replyAuthorName,
   highlighted,
+  showBlueTicks = true,
   onReply,
   onLongPress,
   onReactionPress,
   onQuotePress,
   onOpenImage,
 }: MessageBubbleProps) {
+  useTheme();
   const isSending = message.localState === 'sending';
   const parsed = parseMessageContent(message.content);
   const snapshot = parsed.replyPreview;
@@ -138,7 +148,7 @@ export function MessageBubble({
   const hasMedia = !isDeleted && message.media_url != null;
   const caption = isDeleted ? '' : parsed.text.trim();
   const hasReply = !isDeleted && Boolean(parsed.replyToMessageId || parsed.replyPreview);
-  const canSwipeReply = !isSending && !isDeleted;
+  const canSwipeReply = !message.localState && !isDeleted;
   const isEdited = Boolean(message.is_edited) && !isDeleted;
   const visibleReactions = isDeleted ? {} : message.reactions ?? {};
   const hasReactions = Object.values(visibleReactions).some(
@@ -290,7 +300,9 @@ export function MessageBubble({
               <Text style={[styles.bubbleTime, isOwn && styles.bubbleTimeOwn]}>
                 {formatMessageTime(message.created_at)}
               </Text>
-              {isOwn && !isSending ? <MessageTicks status={message.status} /> : null}
+              {isOwn && !isSending ? (
+                <MessageTicks status={message.status} showBlueTicks={showBlueTicks} />
+              ) : null}
               {isSending ? (
                 <ActivityIndicator
                   size="small"
@@ -446,7 +458,7 @@ function VideoBubble({ url, size }: { url: string; size: MediaSize }) {
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   bubbleSwipeWrap: { position: 'relative', width: '100%' },
   swipeReplyIcon: { position: 'absolute', left: 12, top: 0, bottom: 0, justifyContent: 'center' },
   swipeReplyIconOwn: { left: 12 },
@@ -638,4 +650,4 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.textOnPrimary,
   },
-});
+}));

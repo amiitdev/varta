@@ -1,20 +1,21 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Pressable,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { supabase } from '../../lib/supabase';
 import { useResponsiveLayout } from '../../lib/layout';
-import { colors, radius } from '../../lib/theme';
+import { colors, radius, createThemedStyles } from '../../lib/theme';
+import { useTheme } from '../../lib/ThemeContext';
 
 type Mode = 'login' | 'signup';
 
@@ -22,10 +23,15 @@ const EMAIL_PATTERN = /^\S+@\S+\.\S+$/;
 const MIN_PASSWORD_LENGTH = 6;
 
 export default function LoginScreen() {
+  useTheme();
+  const router = useRouter();
+  const params = useLocalSearchParams<{ email?: string; notice?: string; noticeAt?: string }>();
   const { horizontalPadding, isTablet, keyboardBehavior } = useResponsiveLayout();
   const [mode, setMode] = useState<Mode>('login');
   const [displayName, setDisplayName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(
+    typeof params.email === 'string' ? params.email.trim() : '',
+  );
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -33,6 +39,32 @@ export default function LoginScreen() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
+
+  // Returning from the reset-password screen: prefill the email and show the
+  // success message passed via route params.
+  const paramEmail = typeof params.email === 'string' ? params.email.trim() : '';
+  const paramNotice = typeof params.notice === 'string' ? params.notice : '';
+  const paramNoticeAt = typeof params.noticeAt === 'string' ? params.noticeAt : '';
+  useEffect(() => {
+    if (paramEmail) setEmail(paramEmail);
+  }, [paramEmail]);
+  useEffect(() => {
+    if (!paramNotice) return;
+    setMode('login');
+    setAwaitingConfirmation(false);
+    setPassword('');
+    setError(null);
+    setNotice(paramNotice);
+  }, [paramNotice, paramNoticeAt]);
+
+  function goToForgotPassword() {
+    if (submitting) return;
+    const cleanEmail = email.trim().toLowerCase();
+    router.push({
+      pathname: '/(auth)/reset-password',
+      params: cleanEmail ? { email: cleanEmail } : {},
+    });
+  }
 
   function switchMode(nextMode: Mode) {
     if (submitting || nextMode === mode) return;
@@ -310,6 +342,18 @@ export default function LoginScreen() {
                       />
                     </Pressable>
                   </View>
+                  {mode === 'login' ? (
+                    <Pressable
+                      style={styles.forgotRow}
+                      onPress={goToForgotPassword}
+                      disabled={submitting}
+                      hitSlop={8}
+                      accessibilityRole="link"
+                      accessibilityLabel="Forgot password"
+                    >
+                      <Text style={styles.forgotText}>Forgot password?</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
 
                 {error ? (
@@ -348,7 +392,7 @@ export default function LoginScreen() {
                 <Text style={styles.hint}>
                   {mode === 'login'
                     ? 'New here? Switch to “Create account” to register with email and password.'
-                    : 'If email confirmation is enabled, you will receive a link before you can sign in.'}
+                    : 'If email confirmation is enabled, check your inbox for a confirmation link before signing in.'}
                 </Text>
               </>
             )}
@@ -359,7 +403,7 @@ export default function LoginScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   safeArea: {
     flex: 1,
     backgroundColor: colors.background,
@@ -472,6 +516,16 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: colors.text,
   },
+  forgotRow: {
+    alignSelf: 'flex-end',
+    marginTop: 8,
+    paddingVertical: 2,
+  },
+  forgotText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.primaryText,
+  },
   errorBox: {
     alignSelf: 'stretch',
     flexDirection: 'row',
@@ -574,4 +628,4 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginBottom: 18,
   },
-});
+}));

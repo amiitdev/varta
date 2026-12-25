@@ -15,7 +15,6 @@ import {
   Modal,
   Platform,
   Pressable,
-  StyleSheet,
   Text,
   Vibration,
   View,
@@ -24,6 +23,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 
 import { Avatar } from '../components/Avatar';
+import { ProfilePhotoModal } from '../components/ProfilePhotoModal';
 import { showAlert } from './alert';
 import {
   CALL_RING_TIMEOUT_MS,
@@ -33,11 +33,14 @@ import {
   transitionCall,
 } from './calls';
 import { profileDisplayName } from './format';
+import { visibleAvatarUri } from './privacy';
+import { withProfileSource } from './profiles';
 import { triggerLightHaptic } from './haptics';
 import { isCallingAvailable } from './livekitAudio';
 import { supabase } from './supabase';
-import { colors, radius } from './theme';
+import { colors, radius, createThemedStyles } from './theme';
 import type { Profile } from './types';
+import { useTheme } from './ThemeContext';
 
 interface CallContextValue {
   incomingCall: CallRow | null;
@@ -58,6 +61,7 @@ export function useCall(): CallContextValue {
 }
 
 export function CallProvider({ children }: { children: ReactNode }) {
+  useTheme();
   const router = useRouter();
   const [me, setMe] = useState<string | null>(null);
   const [incomingCall, setIncomingCall] = useState<CallRow | null>(null);
@@ -146,12 +150,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
       return;
     }
     let cancelled = false;
-    void supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', incomingCall.caller_id)
-      .maybeSingle()
-      .then(({ data }) => {
+    void withProfileSource((table) =>
+      supabase.from(table).select('*').eq('id', incomingCall.caller_id).maybeSingle(),
+    ).then(({ data }) => {
         if (cancelled) return;
         setCallerProfile(
           (data as Profile | null) ?? {
@@ -283,9 +284,11 @@ interface IncomingCallModalProps {
 
 function IncomingCallModal({ call, caller, busy, onAccept, onDecline }: IncomingCallModalProps) {
   const pulse = useRef(new Animated.Value(0)).current;
+  const [showPhoto, setShowPhoto] = useState(false);
   const callId = call?.id ?? null;
   const name = profileDisplayName(caller);
   const isVideo = call?.kind === 'video';
+  const callerAvatar = caller ? visibleAvatarUri(null, caller) : null;
 
   // Pulsing glow around the avatar.
   useEffect(() => {
@@ -332,6 +335,7 @@ function IncomingCallModal({ call, caller, busy, onAccept, onDecline }: Incoming
   const pulseOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.38, 0] });
 
   return (
+    <>
     <Modal
       visible={call != null}
       transparent
@@ -366,14 +370,19 @@ function IncomingCallModal({ call, caller, busy, onAccept, onDecline }: Incoming
               ]}
             />
             <View style={styles.avatarRing}>
-              <Avatar name={name} uri={caller?.avatar_url} size={116} />
+              <Avatar
+                name={name}
+                uri={callerAvatar}
+                size={116}
+                onPress={() => setShowPhoto(true)}
+              />
             </View>
           </View>
           <Text style={styles.callerName} numberOfLines={2}>
             {name}
           </Text>
           <Text style={styles.callerSub} numberOfLines={1}>
-            {caller?.email || (isVideo ? 'Video call' : 'Voice call')}
+            {isVideo ? 'Video call' : 'Voice call'}
           </Text>
         </View>
 
@@ -429,10 +438,17 @@ function IncomingCallModal({ call, caller, busy, onAccept, onDecline }: Incoming
         </View>
       </View>
     </Modal>
+    <ProfilePhotoModal
+      visible={showPhoto && call != null}
+      profile={caller}
+      avatarUri={callerAvatar}
+      onClose={() => setShowPhoto(false)}
+    />
+    </>
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   overlay: {
     flex: 1,
     backgroundColor: '#000000',
@@ -572,4 +588,4 @@ const styles = StyleSheet.create({
   buttonDisabled: {
     opacity: 0.5,
   },
-});
+}));

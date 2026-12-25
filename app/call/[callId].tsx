@@ -38,6 +38,8 @@ import {
   type CallStatus,
 } from '../../lib/calls';
 import { profileDisplayName } from '../../lib/format';
+import { visibleAvatarUri } from '../../lib/privacy';
+import { withProfileSource } from '../../lib/profiles';
 import {
   setCallSpeakerEnabled,
   startCallAudio,
@@ -45,9 +47,10 @@ import {
   supportsNativeAudioRouting,
 } from '../../lib/livekitAudio';
 import { supabase } from '../../lib/supabase';
-import { colors, radius } from '../../lib/theme';
+import { colors, radius, createThemedStyles } from '../../lib/theme';
 import { showToast } from '../../lib/toast';
 import type { Profile } from '../../lib/types';
+import { useTheme } from '../../lib/ThemeContext';
 
 const FINAL_STATUSES: CallStatus[] = ['declined', 'declined_busy', 'cancelled', 'ended', 'missed'];
 
@@ -70,6 +73,7 @@ async function ensureCallPermissions(needsCamera: boolean): Promise<void> {
 }
 
 export default function CallScreen() {
+  useTheme();
   useKeepAwake();
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -316,11 +320,9 @@ export default function CallScreen() {
         }
 
         const peerId = row.caller_id === userId ? row.callee_id : row.caller_id;
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', peerId)
-          .maybeSingle();
+        const { data: profile } = await withProfileSource((table) =>
+          supabase.from(table).select('*').eq('id', peerId).maybeSingle(),
+        );
         if (!active) return;
         setPeer((profile as Profile | null) ?? null);
       } catch (unexpected) {
@@ -703,7 +705,7 @@ export default function CallScreen() {
             <View style={styles.glowBottom} />
             <View style={styles.avatarHalo}>
               <View style={styles.avatarRing}>
-                <Avatar name={peerName} uri={peer?.avatar_url} size={124} />
+                <Avatar name={peerName} uri={peer ? visibleAvatarUri(null, peer) : null} size={124} />
               </View>
             </View>
             <Text style={styles.peerName} numberOfLines={2}>
@@ -735,7 +737,7 @@ export default function CallScreen() {
         >
           <View style={styles.topPerson}>
             <View style={styles.topAvatar}>
-              <Avatar name={peerName} uri={peer?.avatar_url} size={38} />
+              <Avatar name={peerName} uri={peer ? visibleAvatarUri(null, peer) : null} size={38} />
             </View>
             <View style={styles.topText}>
               <Text style={styles.topName} numberOfLines={1}>
@@ -866,7 +868,7 @@ function ControlButton({
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   safe: {
     flex: 1,
     backgroundColor: '#000000',
@@ -1199,4 +1201,4 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.textOnPrimary,
   },
-});
+}));

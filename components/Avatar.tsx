@@ -1,27 +1,39 @@
 import { useState } from 'react';
-import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { Image } from 'expo-image';
 
 import { getInitials } from '../lib/format';
-import { colors } from '../lib/theme';
+import { colors, createThemedStyles } from '../lib/theme';
+import { useTheme } from '../lib/ThemeContext';
 
 interface AvatarProps {
   name: string;
   uri?: string | null;
   size?: number;
   style?: StyleProp<ViewStyle>;
+  /** When provided, tapping the avatar invokes this (e.g. profile photo viewer). */
+  onPress?: () => void;
+  accessibilityLabel?: string;
 }
 
 /**
  * Circular profile avatar: renders the remote photo when available and falls
  * back to the user's initials if there is no photo or it fails to load.
  */
-export function Avatar({ name, uri, size = 48, style }: AvatarProps) {
+export function Avatar({
+  name,
+  uri,
+  size = 48,
+  style,
+  onPress,
+  accessibilityLabel,
+}: AvatarProps) {
+  useTheme();
   const [failedUri, setFailedUri] = useState<string | null>(null);
   const showImage = Boolean(uri) && failedUri !== uri;
   const fontSize = Math.max(11, Math.round(size * 0.36));
 
-  return (
+  const content = (
     <View
       style={[
         styles.container,
@@ -44,9 +56,24 @@ export function Avatar({ name, uri, size = 48, style }: AvatarProps) {
       )}
     </View>
   );
+
+  if (onPress) {
+    return (
+      <Pressable
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? `View ${name}'s profile photo`}
+        hitSlop={4}
+      >
+        {content}
+      </Pressable>
+    );
+  }
+
+  return content;
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => ({
   container: {
     backgroundColor: colors.primarySoft,
     borderWidth: 1,
@@ -64,4 +91,4 @@ const styles = StyleSheet.create({
     color: colors.primaryText,
     letterSpacing: 0.5,
   },
-});
+}));

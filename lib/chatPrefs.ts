@@ -1,3 +1,4 @@
+import { removeOutboxEntriesForPeer } from './outbox';
 import { supabase } from './supabase';
 
 export interface ChatPrefs {
@@ -47,4 +48,19 @@ export async function saveChatPrefs(prefs: ChatPrefs): Promise<void> {
     },
   });
   if (error) throw error;
+}
+
+/**
+ * Clears a conversation for this device: hides every message up to `clearedAt`
+ * and discards any queued offline messages for that peer, so the next message
+ * starts a brand-new conversation from the top of the chat UI.
+ */
+export async function clearChatForPeer(
+  prefs: ChatPrefs,
+  peerId: string,
+): Promise<string> {
+  const clearedAt = new Date().toISOString();
+  await saveChatPrefs({ ...prefs, clears: { ...prefs.clears, [peerId]: clearedAt } });
+  await removeOutboxEntriesForPeer(peerId);
+  return clearedAt;
 }
