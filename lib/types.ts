@@ -26,6 +26,8 @@ export interface Profile {
   last_seen_at?: string | null;
   /** When true, other users cannot see this user's last seen timestamp. */
   hide_last_seen?: boolean;
+  /** Personal shareable invite code (only populated for the signed-in user). */
+  invite_code?: string | null;
   created_at: string;
   updated_at: string;
 }

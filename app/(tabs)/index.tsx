@@ -1,19 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, AppState, FlatList, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Avatar } from '../../components/Avatar';
 import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
-import { ProfilePhotoModal } from '../../components/ProfilePhotoModal';
 import { showAlert, confirmAction } from '../../lib/alert';
 import { blockPeer, fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
+import {
+  extractInviteCode,
+  getAcceptedPartnerIds,
+  listPendingRequests,
+  lookupInviteCode,
+  respondToChatRequest,
+  searchUsersByExactIdentity,
+  type IncomingChatRequest,
+} from '../../lib/chatRequests';
 import { clearChatForPeer, readChatPrefs, isMessageHiddenForMe } from '../../lib/chatPrefs';
 import { markMessagesDelivered } from '../../lib/chatService';
 import { formatLastSeen, formatListTime, messagePreview, profileDisplayName } from '../../lib/format';
 import { visibleAvatarUri } from '../../lib/privacy';
 import { withProfileSource } from '../../lib/profiles';
 import { useResponsiveLayout } from '../../lib/layout';
+import { useModalSafeArea } from '../../lib/useModalSafeArea';
 import { supabase } from '../../lib/supabase';
 import { colors, radius, createThemedStyles } from '../../lib/theme';
 import { showToast } from '../../lib/toast';
@@ -28,7 +37,6 @@ export default function UsersScreen() {
   const { isCompact, horizontalPadding } = useResponsiveLayout();
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [currentProfile, setCurrentProfile] = useState<Profile | null>(null);
-  const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [users, setUsers] = useState<ChatUser[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -38,6 +46,19 @@ export default function UsersScreen() {
   const [blockedIds, setBlockedIds] = useState<string[]>([]);
   const [optionsUser, setOptionsUser] = useState<ChatUser | null>(null);
   const [busyPeerId, setBusyPeerId] = useState<string | null>(null);
+  const [acceptedIds, setAcceptedIds] = useState<Set<string> | null>(null);
+  const [pendingRequests, setPendingRequests] = useState<IncomingChatRequest[]>([]);
+  const [requestsOpen, setRequestsOpen] = useState(false);
+  const [respondingId, setRespondingId] = useState<string | null>(null);
+  const [discoveryOpen, setDiscoveryOpen] = useState(false);
+  const [discoveryQuery, setDiscoveryQuery] = useState('');
+  const [discoveryResults, setDiscoveryResults] = useState<Profile[]>([]);
+  const [discoverySearched, setDiscoverySearched] = useState(false);
+  const [discoveryLoading, setDiscoveryLoading] = useState(false);
+  const [discoveryInvite, setDiscoveryInvite] = useState('');
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const modalSafeArea = useModalSafeArea();
+  const permissionReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasLoadedRef = useRef(false);
   const typingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -50,17 +71,21 @@ export default function UsersScreen() {
       if (!user) { setUsers([]); return; }
       setCurrentUserId(user.id);
       const prefs = readChatPrefs(user);
-      const [ownProfileResult, profilesResult, messagesResult, myBlocks] = await Promise.all([
+      const [ownProfileResult, profilesResult, messagesResult, myBlocks, accepted, requests] = await Promise.all([
         withProfileSource((table) => supabase.from(table).select('*').eq('id', user.id).maybeSingle()),
         withProfileSource((table) => supabase.from(table).select('*').neq('id', user.id).order('display_name', { ascending: true })),
         supabase.from('messages').select('*').or(`sender_id.eq.${user.id},receiver_id.eq.${user.id}`).order('created_at', { ascending: false }).limit(200),
         fetchMyBlockedIds(user.id),
+        getAcceptedPartnerIds(user.id),
+        listPendingRequests(),
       ]);
       if (ownProfileResult.error) throw ownProfileResult.error;
       if (profilesResult.error) throw profilesResult.error;
       if (messagesResult.error) throw messagesResult.error;
       setCurrentProfile((ownProfileResult.data as Profile | null) ?? null);
       setBlockedIds(myBlocks);
+      setAcceptedIds(accepted);
+      setPendingRequests(requests);
       const blockedSet = new Set(myBlocks);
       const lastByPeer = new Map<string, Message>();
       for (const message of (messagesResult.data ?? []) as Message[]) {
@@ -69,8 +94,10 @@ export default function UsersScreen() {
         if (isMessageHiddenForMe(message, peerId, prefs)) continue;
         if (!lastByPeer.has(peerId)) lastByPeer.set(peerId, message);
       }
+      // Only accepted connections appear in the active Chats list.
       const list: ChatUser[] = ((profilesResult.data ?? []) as Profile[])
         .filter((profile) => !blockedSet.has(profile.id))
+        .filter((profile) => accepted === null || accepted.has(profile.id))
         .map((profile) => ({ ...profile, lastMessage: lastByPeer.get(profile.id) ?? null }));
       setUsers(list);
       hasLoadedRef.current = true;
@@ -210,6 +237,40 @@ export default function UsersScreen() {
     };
   }, [currentUserId, blockedIds]);
 
+  // Live chat-request inbox: keeps the Message Requests count and the active
+  // chat list in sync when requests arrive or are answered on another device.
+  useEffect(() => {
+    if (!currentUserId) return;
+    let active = true;
+    const scheduleReload = () => {
+      if (!active) return;
+      if (permissionReloadTimerRef.current) clearTimeout(permissionReloadTimerRef.current);
+      permissionReloadTimerRef.current = setTimeout(() => {
+        permissionReloadTimerRef.current = null;
+        void load(false);
+      }, 250);
+    };
+    const channel = supabase
+      .channel(`requests-inbox:${currentUserId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'chat_requests', filter: `recipient_id=eq.${currentUserId}` },
+        scheduleReload,
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'chat_requests', filter: `requester_id=eq.${currentUserId}` },
+        scheduleReload,
+      )
+      .subscribe();
+    return () => {
+      active = false;
+      if (permissionReloadTimerRef.current) clearTimeout(permissionReloadTimerRef.current);
+      permissionReloadTimerRef.current = null;
+      void supabase.removeChannel(channel);
+    };
+  }, [currentUserId, load]);
+
   const handleRefresh = useCallback(() => { setRefreshing(true); void load(false); }, [load]);
   function openChat(user: ChatUser) { router.push({ pathname: '/chat/[userId]', params: { userId: user.id } }); }
 
@@ -283,9 +344,106 @@ export default function UsersScreen() {
     }
   }
 
+  async function respondToRequest(item: IncomingChatRequest, decision: 'accepted' | 'declined') {
+    if (!currentUserId || respondingId) return;
+    setRespondingId(item.id);
+    try {
+      await respondToChatRequest(item.id, decision);
+      showToast(
+        decision === 'accepted'
+          ? `You and ${profileDisplayName(item.requester)} can now chat.`
+          : 'Chat request declined.',
+        'success',
+        'Done',
+      );
+      await load(false);
+    } catch (unexpected) {
+      showAlert(
+        decision === 'accepted' ? 'Could not accept request' : 'Could not decline request',
+        unexpected instanceof Error ? unexpected.message : 'Please try again.',
+      );
+    } finally {
+      setRespondingId(null);
+    }
+  }
+
+  function promptDeclineRequest(item: IncomingChatRequest) {
+    confirmAction({
+      title: 'Decline chat request?',
+      message: `${profileDisplayName(item.requester)} will not be able to message or call you. They can request again after 24 hours.`,
+      confirmText: 'Decline',
+      destructive: true,
+      onConfirm: () => { void respondToRequest(item, 'declined'); },
+    });
+  }
+
+  function promptBlockRequester(item: IncomingChatRequest) {
+    if (!currentUserId) return;
+    const name = profileDisplayName(item.requester);
+    confirmAction({
+      title: `Block ${name}?`,
+      message: `${name} won't be able to send you chat requests, messages, or calls.`,
+      confirmText: 'Block',
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          try {
+            await blockPeer(currentUserId, item.requester_id);
+            showToast(`${name} blocked.`, 'success', 'Done');
+            await load(false);
+          } catch (unexpected) {
+            showAlert('Could not block user', unexpected instanceof Error ? unexpected.message : 'Please try again.');
+          }
+        })();
+      },
+    });
+  }
+
+  async function runDiscoverySearch() {
+    const q = discoveryQuery.trim();
+    setDiscoveryError(null);
+    setDiscoverySearched(true);
+    setDiscoveryResults([]);
+    if (!q) return;
+    setDiscoveryLoading(true);
+    try {
+      setDiscoveryResults(await searchUsersByExactIdentity(q));
+    } catch (unexpected) {
+      setDiscoveryError(unexpected instanceof Error ? unexpected.message : 'Search failed.');
+    } finally {
+      setDiscoveryLoading(false);
+    }
+  }
+
+  async function openInviteCode() {
+    const code = extractInviteCode(discoveryInvite);
+    setDiscoveryError(null);
+    if (!code) {
+      setDiscoveryError('Enter a valid invite code or varta://invite/ link.');
+      return;
+    }
+    try {
+      await lookupInviteCode(code);
+      setDiscoveryOpen(false);
+      setDiscoveryInvite('');
+      router.push({ pathname: '/invite/[code]', params: { code } });
+    } catch (unexpected) {
+      setDiscoveryError(unexpected instanceof Error ? unexpected.message : 'Could not look up invite code.');
+    }
+  }
+
+  function closeDiscovery() {
+    setDiscoveryOpen(false);
+    setDiscoveryError(null);
+    setDiscoveryQuery('');
+    setDiscoveryResults([]);
+    setDiscoverySearched(false);
+    setDiscoveryInvite('');
+  }
+
   const options: ChatOptionItem[] = optionsUser
     ? [
-        { key: 'profile', label: 'View contact', icon: 'person-outline', onPress: () => { setViewingProfile(optionsUser); setOptionsUser(null); } },
+        { key: 'profile', label: 'View contact', icon: 'person-outline', onPress: () => { const target = optionsUser; setOptionsUser(null); router.push({ pathname: '/contact/[userId]', params: { userId: target.id } }); } },
         {
           key: 'block',
           label: blockedIds.includes(optionsUser.id)
@@ -319,9 +477,14 @@ export default function UsersScreen() {
     <SafeAreaView style={styles.safeArea} edges={['top']}>
       <View style={[styles.header, { paddingHorizontal: horizontalPadding }]}>
         <Text style={styles.title} maxFontSizeMultiplier={1.1}>Chats</Text>
-        <Pressable style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]} onPress={() => router.push('/(tabs)/settings')} accessibilityRole="button" accessibilityLabel="Open settings and profile" hitSlop={8}>
-          <Avatar name={myName} uri={currentProfile?.avatar_url} size={38} />
-        </Pressable>
+        <View style={styles.headerActions}>
+          <Pressable style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]} onPress={() => setDiscoveryOpen(true)} accessibilityRole="button" accessibilityLabel="Find people or enter an invite code" hitSlop={8}>
+            <Ionicons name="person-add-outline" size={22} color={colors.text} />
+          </Pressable>
+          <Pressable style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]} onPress={() => router.push('/(tabs)/settings')} accessibilityRole="button" accessibilityLabel="Open settings and profile" hitSlop={8}>
+            <Avatar name={myName} uri={currentProfile?.avatar_url} size={38} />
+          </Pressable>
+        </View>
       </View>
       <View style={[styles.searchWrap, { marginHorizontal: horizontalPadding }]}>
         <Ionicons name="search-outline" size={19} color={colors.textMuted} />
@@ -342,6 +505,25 @@ export default function UsersScreen() {
           </Pressable>
         ) : null}
       </View>
+      {pendingRequests.length > 0 ? (
+        <Pressable
+          style={({ pressed }) => [styles.requestsBanner, pressed && styles.pressed, { marginHorizontal: horizontalPadding }]}
+          onPress={() => setRequestsOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${pendingRequests.length} message requests`}
+        >
+          <View style={styles.requestsIcon}>
+            <Ionicons name="mail-unread-outline" size={19} color={colors.primaryText} />
+          </View>
+          <View style={styles.requestsText}>
+            <Text style={styles.requestsTitle}>Message Requests ({pendingRequests.length})</Text>
+            <Text style={styles.requestsSubtitle} numberOfLines={1}>
+              {profileDisplayName(pendingRequests[0].requester)} and others want to chat with you
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+        </Pressable>
+      ) : null}
       {error ? (
         <View style={[styles.errorBanner, { marginHorizontal: horizontalPadding }]}>
           <Ionicons name="alert-circle" size={18} color={colors.danger} />
@@ -372,7 +554,8 @@ export default function UsersScreen() {
                   name={name}
                   uri={visibleAvatarUri(currentUserId, item)}
                   size={52}
-                  onPress={() => setViewingProfile(item)}
+                  onPress={() => router.push({ pathname: '/contact/[userId]', params: { userId: item.id } })}
+                  accessibilityLabel={`View ${name}'s contact info`}
                 />
                 <View style={styles.rowBody}>
                   <View style={styles.rowTop}>
@@ -400,23 +583,209 @@ export default function UsersScreen() {
           ListEmptyComponent={
             <View style={styles.centerState}>
               <View style={styles.emptyIcon}><Ionicons name="people-outline" size={34} color={colors.primaryText} /></View>
-              <Text style={styles.emptyTitle}>No one else here yet</Text>
-              <Text style={styles.centerStateText}>{currentUserId ? 'Create a second account on another device or open the web version in a browser, then pull down to refresh.' : 'Sign in with another account to start a conversation.'}</Text>
+              <Text style={styles.emptyTitle}>No chats yet</Text>
+              <Text style={styles.centerStateText}>
+                {currentUserId
+                  ? 'Find someone by exact username or email, or share your invite code from Settings. Accepted chats appear here.'
+                  : 'Sign in with another account to start a conversation.'}
+              </Text>
             </View>
           }
         />
       )}
-      <ProfilePhotoModal
-        visible={viewingProfile != null}
-        profile={viewingProfile}
-        avatarUri={viewingProfile ? visibleAvatarUri(currentUserId, viewingProfile) : null}
-        onClose={() => setViewingProfile(null)}
-      />
       <ChatOptionsSheet
         visible={optionsUser != null}
         options={options}
         onClose={() => setOptionsUser(null)}
       />
+
+      {/* Message Requests inbox */}
+      <Modal
+        visible={requestsOpen}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setRequestsOpen(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setRequestsOpen(false)} accessibilityRole="button" accessibilityLabel="Close message requests" />
+          <View style={[styles.modalSheet, { paddingTop: modalSafeArea.top + 12, paddingBottom: modalSafeArea.bottom + 20 }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Message Requests</Text>
+              <Pressable onPress={() => setRequestsOpen(false)} hitSlop={8} accessibilityRole="button" accessibilityLabel="Close">
+                <Ionicons name="close" size={22} color={colors.textMuted} />
+              </Pressable>
+            </View>
+            <FlatList
+              data={pendingRequests}
+              keyExtractor={(item) => item.id}
+              contentContainerStyle={styles.modalList}
+              ListEmptyComponent={<Text style={styles.centerStateText}>No pending requests.</Text>}
+              renderItem={({ item }) => {
+                const name = profileDisplayName(item.requester);
+                const busy = respondingId === item.id;
+                return (
+                  <View style={styles.requestCard}>
+                    <Pressable
+                      style={styles.requestTop}
+                      onPress={() => {
+                        setRequestsOpen(false);
+                        router.push({ pathname: '/chat/[userId]', params: { userId: item.requester_id } });
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open chat request from ${name}`}
+                    >
+                      <Avatar name={name} uri={visibleAvatarUri(currentUserId, item.requester)} size={46} />
+                      <View style={styles.requestInfo}>
+                        <Text style={styles.requestName} numberOfLines={1}>{name}</Text>
+                        <Text style={styles.requestTime}>{formatListTime(item.created_at)}</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={17} color={colors.textMuted} />
+                    </Pressable>
+                    {item.intro_message ? (
+                      <View style={styles.introBubble}>
+                        <Text style={styles.introText}>{item.intro_message}</Text>
+                      </View>
+                    ) : (
+                      <Text style={styles.requestNoIntro}>No intro message</Text>
+                    )}
+                    <View style={styles.requestActions}>
+                      <Pressable
+                        style={({ pressed }) => [styles.requestAccept, pressed && styles.pressed]}
+                        disabled={busy}
+                        onPress={() => void respondToRequest(item, 'accepted')}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Accept chat request from ${name}`}
+                      >
+                        {busy ? <ActivityIndicator size="small" color={colors.textOnPrimary} /> : <Ionicons name="checkmark" size={17} color={colors.textOnPrimary} />}
+                        <Text style={styles.requestAcceptText}>Accept</Text>
+                      </Pressable>
+                      <Pressable
+                        style={({ pressed }) => [styles.requestDecline, pressed && styles.pressed]}
+                        disabled={busy}
+                        onPress={() => promptDeclineRequest(item)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Decline chat request from ${name}`}
+                      >
+                        <Text style={styles.requestDeclineText}>Decline</Text>
+                      </Pressable>
+                      <Pressable
+                        style={({ pressed }) => [styles.requestBlock, pressed && styles.pressed]}
+                        disabled={busy}
+                        onPress={() => promptBlockRequester(item)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Block ${name}`}
+                      >
+                        <Text style={styles.requestBlockText}>Block</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                );
+              }}
+            />
+          </View>
+        </View>
+      </Modal>
+
+      {/* Find people + join via invite code */}
+      <Modal
+        visible={discoveryOpen}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={closeDiscovery}
+      >
+        <View style={styles.modalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={closeDiscovery} accessibilityRole="button" accessibilityLabel="Close find people" />
+          <View style={[styles.modalSheet, { paddingTop: modalSafeArea.top + 12, paddingBottom: modalSafeArea.bottom + 20 }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Find people</Text>
+              <Pressable onPress={closeDiscovery} hitSlop={8} accessibilityRole="button" accessibilityLabel="Close">
+                <Ionicons name="close" size={22} color={colors.textMuted} />
+              </Pressable>
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.modalList}>
+              <Text style={styles.discoveryLabel}>JOIN VIA INVITE CODE</Text>
+              <View style={styles.discoveryInputRow}>
+                <Ionicons name="key-outline" size={18} color={colors.textMuted} />
+                <TextInput
+                  style={styles.discoveryInput}
+                  value={discoveryInvite}
+                  onChangeText={setDiscoveryInvite}
+                  placeholder="Paste code or varta://invite/…"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  onSubmitEditing={() => void openInviteCode()}
+                  accessibilityLabel="Invite code or link"
+                />
+                <Pressable
+                  style={({ pressed }) => [styles.discoveryButton, pressed && styles.pressed]}
+                  onPress={() => void openInviteCode()}
+                  accessibilityRole="button"
+                  accessibilityLabel="Look up invite code"
+                >
+                  <Text style={styles.discoveryButtonText}>Join</Text>
+                </Pressable>
+              </View>
+
+              <Text style={[styles.discoveryLabel, { marginTop: 22 }]}>SEARCH BY EXACT USERNAME OR EMAIL</Text>
+              <View style={styles.discoveryInputRow}>
+                <Ionicons name="search-outline" size={18} color={colors.textMuted} />
+                <TextInput
+                  style={styles.discoveryInput}
+                  value={discoveryQuery}
+                  onChangeText={setDiscoveryQuery}
+                  placeholder="username or email"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="search"
+                  onSubmitEditing={() => void runDiscoverySearch()}
+                  accessibilityLabel="Exact username or email"
+                />
+                <Pressable
+                  style={({ pressed }) => [styles.discoveryButton, pressed && styles.pressed]}
+                  onPress={() => void runDiscoverySearch()}
+                  disabled={discoveryLoading}
+                  accessibilityRole="button"
+                  accessibilityLabel="Search for user"
+                >
+                  {discoveryLoading ? <ActivityIndicator size="small" color={colors.textOnPrimary} /> : <Text style={styles.discoveryButtonText}>Find</Text>}
+                </Pressable>
+              </View>
+
+              {discoveryError ? <Text style={styles.discoveryError}>{discoveryError}</Text> : null}
+              {discoverySearched && !discoveryLoading && discoveryResults.length === 0 && !discoveryError ? (
+                <Text style={styles.discoveryHint}>No exact matches. Ask for their invite code instead.</Text>
+              ) : null}
+              {discoveryResults.map((profile) => {
+                const name = profileDisplayName(profile);
+                const subtitle = profile.hide_email === false && profile.email ? profile.email : '@' + (profile.email?.split('@')[0] ?? name);
+                return (
+                  <Pressable
+                    key={profile.id}
+                    style={({ pressed }) => [styles.discoveryResult, pressed && styles.pressed]}
+                    onPress={() => {
+                      closeDiscovery();
+                      router.push({ pathname: '/chat/[userId]', params: { userId: profile.id } });
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open chat request flow for ${name}`}
+                  >
+                    <Avatar name={name} uri={visibleAvatarUri(currentUserId, profile)} size={44} />
+                    <View style={styles.requestInfo}>
+                      <Text style={styles.requestName}>{name}</Text>
+                      <Text style={styles.requestTime} numberOfLines={1}>{subtitle}</Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={17} color={colors.textMuted} />
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -425,6 +794,8 @@ const styles = createThemedStyles(() => ({
   safeArea: { flex: 1, backgroundColor: colors.background },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 10, paddingBottom: 12, gap: 12 },
   title: { fontSize: 24, fontWeight: '800', color: colors.text, letterSpacing: -0.5 },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  headerButton: { width: 38, height: 38, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
   profileButton: { borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
   pressed: { opacity: 0.7 },
   searchWrap: {
@@ -464,4 +835,130 @@ const styles = createThemedStyles(() => ({
   preview: { flex: 1, fontSize: 13.5, color: colors.textMuted },
   previewTyping: { flex: 1, fontSize: 13.5, fontWeight: '700', color: colors.primaryText },
   deleteButton: { width: 32, height: 32, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
+  requestsBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginBottom: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    borderRadius: radius.lg,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  requestsIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  requestsText: { flex: 1, gap: 2 },
+  requestsTitle: { fontSize: 14.5, fontWeight: '700', color: colors.primaryText },
+  requestsSubtitle: { fontSize: 12.5, color: colors.textMuted },
+  modalOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: colors.overlay },
+  modalSheet: {
+    maxHeight: '88%',
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  modalTitle: { fontSize: 18, fontWeight: '800', color: colors.text },
+  modalList: { paddingHorizontal: 18, paddingTop: 14, gap: 12 },
+  requestCard: {
+    padding: 14,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
+    gap: 10,
+  },
+  requestTop: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  requestInfo: { flex: 1, gap: 3 },
+  requestName: { fontSize: 15.5, fontWeight: '700', color: colors.text },
+  requestTime: { fontSize: 12, color: colors.textMuted },
+  introBubble: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.ownBubble,
+  },
+  introText: { fontSize: 14, lineHeight: 20, color: colors.text },
+  requestNoIntro: { fontSize: 12.5, fontStyle: 'italic', color: colors.textMuted },
+  requestActions: { flexDirection: 'row', gap: 8 },
+  requestAccept: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primary,
+  },
+  requestAcceptText: { fontSize: 13.5, fontWeight: '700', color: colors.textOnPrimary },
+  requestDecline: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  requestDeclineText: { fontSize: 13.5, fontWeight: '600', color: colors.text },
+  requestBlock: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.dangerSoft,
+  },
+  requestBlockText: { fontSize: 13.5, fontWeight: '600', color: colors.danger },
+  discoveryLabel: { fontSize: 11, fontWeight: '700', letterSpacing: 0.8, color: colors.textMuted },
+  discoveryInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 8,
+    paddingLeft: 12,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  discoveryInput: { flex: 1, paddingVertical: 11, fontSize: 14, color: colors.text },
+  discoveryButton: {
+    paddingVertical: 11,
+    paddingHorizontal: 16,
+    borderTopRightRadius: radius.pill,
+    borderBottomRightRadius: radius.pill,
+    backgroundColor: colors.primary,
+  },
+  discoveryButtonText: { fontSize: 13.5, fontWeight: '700', color: colors.textOnPrimary },
+  discoveryError: { fontSize: 13, color: colors.danger, marginTop: 10 },
+  discoveryHint: { fontSize: 13, color: colors.textMuted, marginTop: 12 },
+  discoveryResult: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
 }));

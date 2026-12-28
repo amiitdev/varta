@@ -5,7 +5,7 @@
 **A private, real-time 1-on-1 chat & calling app — WhatsApp-style experience, 100% free-tier stack.**
 
 [![Latest Release](https://img.shields.io/github/v/release/amiitdev/varta?label=latest%20release&color=6EE7B7&style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
-[![Version](https://img.shields.io/badge/app%20version-1.3.5%20%28code%2016%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
+[![Version](https://img.shields.io/badge/app%20version-1.5.0%20%28code%2023%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
 [![Expo](https://img.shields.io/badge/Expo-~58.1.5-000000?logo=expo&style=for-the-badge)](https://expo.dev)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88.2-61DAFB?logo=react&style=for-the-badge)](https://reactnative.dev)
 [![Supabase](https://img.shields.io/badge/Supabase-Auth%20%2B%20Postgres%20%2B%20Realtime-3ECF8E?logo=supabase&style=for-the-badge)](https://supabase.com)
@@ -21,14 +21,14 @@
 
 ## ⬇️ Download — Latest Release
 
-**`v1.3.5` (versionCode 16)** is the latest released version.
+**`v1.5.0` (versionCode 23)** is the latest released version.
 
 | | |
 | --- | --- |
-| **Release notes & APK** | [**Download varta-v1.3.5.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
+| **Release notes & APK** | [**Download varta-v1.5.0.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
 | **Package** | `com.varta.chat` · Android 7.0+ (API 24+) |
 | **Signing** | `CN=Expo Chat` · SHA-256 `75fa269cb67068d3cf24a69afe3ac0cab72375caf7f9e113cc2a94cae6a01ad0` |
-| **Install from laptop** | `adb install -r varta-v1.3.5.apk` |
+| **Install from laptop** | `adb install -r varta-v1.5.0.apk` |
 
 > Keep the same release key for future updates (`android/keystore.properties` + `android/app/expo-chat-release.keystore`, both gitignored).
 
@@ -56,6 +56,11 @@
 - **WhatsApp-style compact call control:** one phone button (tap for voice call) with a small chevron dropdown for **Voice call / Video call**, freeing header space; calls launch a **global incoming-call card** with caller avatar, repeating vibration, Accept and Decline.
 - **LiveKit Cloud WebRTC** call screen with duration timer, mute, camera toggle, speaker routing, local PiP preview, 45 s ring timeout, busy auto-decline, and remote hang-up handling.
 - Room-scoped 2-hour tokens minted by the `livekit-token` Edge Function — API secrets never ship in the app.
+
+### ✋ Chat Requests & invite codes
+- **No messaging or calling without approval:** server-enforced (`RLS` + `can_chat_between()` SECURITY DEFINER RPC) on `messages`, `calls`, `transition_call()`, `livekit-token`, delivery receipts, and push notifications. Existing conversations are backfilled as accepted when migration #9 runs.
+- **One text-only intro message (max 300 chars, no links/media):** attach it when sending a request; the recipient sees it in **Message Requests (N)** with **Accept / Decline / Block**. Requests can be cancelled while pending, and declined pairs can request again after 24 hours.
+- **Discovery:** search by exact username or email (respects `hide_my_email` and blocks), or share your personal `varta://invite/<code>` link from **Settings → Invite & Share** (Copy link, Share, Regenerate). Deep links and pasted codes open the invite screen directly.
 
 ### 🛡️ Blocking & privacy
 - **⋮ three-dot menu** in the chat header and on every Chats row → **Block / Unblock**, **View contact**, **Clear chat**.
@@ -107,7 +112,8 @@ varta/
 │   │   ├── index.tsx                # Chats list + ⋮ menu (block / clear) + previews
 │   │   ├── calls.tsx                # Missed / Incoming / Outgoing call history
 │   │   └── settings.tsx             # Profile, themes, privacy, blocked contacts, notifications, admin
-│   ├── chat/[userId].tsx            # Conversation, composer, ⋮ menu, reactions, clear/block
+│   ├── chat/[userId].tsx            # Conversation, permission gate, composer, ⋮ menu, reactions, clear/block
+│   ├── invite/[code].tsx            # Shared invite-code deep link landing screen
 │   ├── call/[callId].tsx            # LiveKit voice/video UI
 │   └── admin.tsx                    # Admin-only user management
 ├── components/
@@ -169,6 +175,7 @@ EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET=chat_unsigned
 | 6 | [`supabase_blocks_migration.sql`](./supabase_blocks_migration.sql) | `blocks`, `is_blocked_between()`, server-enforced message/call/avatar/delivery/notification block rules |
 | 7 | [`supabase_admin_migration.sql`](./supabase_admin_migration.sql) | `app_admins`, `is_admin()`, `admin_audit_log` |
 | 8 | [`supabase_last_seen_migration.sql`](./supabase_last_seen_migration.sql) | `profiles.last_seen_at`, `hide_last_seen`, `update_last_seen()` RPC, last-seen redaction in `profile_directory` |
+| 9 | [`supabase_chat_requests_migration.sql`](./supabase_chat_requests_migration.sql) | `profiles.invite_code`, `chat_requests` (one text-only intro), `can_chat_between()` RLS enforcement for messages/calls/LiveKit tokens, blocked-request cleanup, `chat_request` push trigger |
 | — | [`supabase_optional_cloudinary_cleanup.sql`](./supabase_optional_cloudinary_cleanup.sql) | *Optional:* replace row-only purge with Cloudinary asset cleanup via `pg_cron` + `pg_net` |
 
 ### 2. Edge Functions
@@ -215,7 +222,7 @@ Bump `"version"` in `app.json`, `"versionCode"` in `app.json` **and** `android/a
 
 - **RLS is the access-control layer.** The `EXPO_PUBLIC_SUPABASE_ANON_KEY` is public by design; without a valid user JWT no rows are readable or writable.
 - Messages can only be read by their participants (and never while blocked), inserted only as yourself (and never while blocked), and updated only by the sender within guarded columns. Reactions and receipts go through `SECURITY DEFINER` RPCs with `SET search_path = public, pg_temp`.
-- Blocking is enforced by the `messages` / `calls` RLS policies, receipt RPCs, `profile_directory` view, `get_visible_avatars()`, push trigger, Edge Function, and native notification service — not just hidden UI.
+- Blocking is enforced by the `messages` / `calls` RLS policies, receipt RPCs, `profile_directory` view, `get_visible_avatars()`, push trigger, Edge Function, and native notification service — not just hidden UI. Blocking also wipes pending request history between the pair so unblocking requires a fresh request.
 - `app_admins` has RLS with no client policies/grants; `is_admin()` checks `auth.uid()`; all admin writes go through the `admin-users` Edge Function and write to `admin_audit_log`.
 - Cloudinary API keys/secrets, LiveKit secrets, and `PUSH_FUNCTION_SECRET` live only in Edge Function secrets or Vault — never in the app bundle.
 - Password reset never reveals whether an email exists, uses single-use OTPs, and revokes all sessions globally on success.

@@ -6,6 +6,7 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
+  Share,
   Switch,
   Text,
   TextInput,
@@ -16,10 +17,12 @@ import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useModalSafeArea } from '../../lib/useModalSafeArea';
 import * as ImagePicker from 'expo-image-picker';
+import * as Clipboard from 'expo-clipboard';
 import Constants from 'expo-constants';
 
 import { showAlert, confirmAction } from '../../lib/alert';
 import { fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
+import { getMyInviteCode, inviteLinkFromCode, regenerateInviteCode } from '../../lib/chatRequests';
 import { showToast } from '../../lib/toast';
 import { Avatar } from '../../components/Avatar';
 import { toPickedAttachment, uploadMediaToCloudinary, validatePickedMedia } from '../../lib/cloudinary';
@@ -112,6 +115,8 @@ export default function SettingsScreen() {
 
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
 
   const hasLoadedRef = useRef(false);
 
@@ -178,6 +183,7 @@ export default function SettingsScreen() {
 
       setProfile(row);
       setDisplayName(row.display_name ?? '');
+      setInviteCode(row.invite_code ?? (await getMyInviteCode().catch(() => null)));
       hasLoadedRef.current = true;
     } catch (unexpected) {
       setLoadError(
@@ -578,6 +584,59 @@ export default function SettingsScreen() {
     }
   }
 
+  /* -------------------------------- Invite & Share ------------------------------- */
+
+  async function copyInviteLink() {
+    if (!inviteCode) return;
+    try {
+      await Clipboard.setStringAsync(inviteLinkFromCode(inviteCode));
+      showToast('Invite link copied.', 'success', 'Done');
+    } catch {
+      showAlert('Could not copy link', 'Please try again.');
+    }
+  }
+
+  async function shareInviteLink() {
+    if (!inviteCode) return;
+    const link = inviteLinkFromCode(inviteCode);
+    try {
+      await Share.share({
+        message: `Chat with me on Varta! Send a chat request using my invite link: ${link}`,
+        url: link,
+        title: 'Varta invite',
+      });
+    } catch {
+      // User dismissed the share sheet.
+    }
+  }
+
+  function promptRegenerateInvite() {
+    confirmAction({
+      title: 'Regenerate invite code?',
+      message: 'Your old invite link will stop working. Anyone with the new code can send you a chat request.',
+      confirmText: 'Regenerate',
+      destructive: true,
+      onConfirm: () => { void doRegenerateInvite(); },
+    });
+  }
+
+  async function doRegenerateInvite() {
+    setInviteBusy(true);
+    try {
+      const next = await regenerateInviteCode();
+      setInviteCode(next);
+      setProfile((prev) => (prev ? { ...prev, invite_code: next } : prev));
+      showToast('New invite code ready.', 'success', 'Done');
+    } catch (unexpected) {
+      showAlert(
+        'Could not regenerate code',
+        unexpected instanceof Error ? unexpected.message : 'Please try again.',
+      );
+    } finally {
+      setInviteBusy(false);
+    }
+  }
+
   /* --------------------------------- Account -------------------------------- */
 
   function confirmLogout() {
@@ -897,6 +956,69 @@ export default function SettingsScreen() {
                       </View>
                     ) : null}
                   </View>
+                </View>
+
+                {/* --------------------------- Invite & Share -------------------------- */}
+                <Text style={styles.sectionLabel}>Invite &amp; Share</Text>
+                <View style={styles.card}>
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingIcon}>
+                      <Ionicons name="person-add-outline" size={20} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Your invite code</Text>
+                      <Text style={styles.settingDescription}>
+                        Share your link so new people can send you a chat request. You approve every request before they can message or call.
+                      </Text>
+                    </View>
+                  </View>
+                  {inviteCode ? (
+                    <>
+                      <View style={styles.inviteCodeBox}>
+                        <Text style={styles.inviteCodeLabel}>CODE</Text>
+                        <Text style={styles.inviteCodeText} selectable>{inviteCode}</Text>
+                      </View>
+                      <View style={styles.inviteActions}>
+                        <Pressable
+                          style={({ pressed }) => [styles.invitePrimaryButton, pressed && styles.pressed]}
+                          onPress={() => void copyInviteLink()}
+                          accessibilityRole="button"
+                          accessibilityLabel="Copy invite link"
+                        >
+                          <Ionicons name="copy-outline" size={16} color={colors.textOnPrimary} />
+                          <Text style={styles.saveButtonText}>Copy link</Text>
+                        </Pressable>
+                        <Pressable
+                          style={({ pressed }) => [styles.inviteSecondaryButton, pressed && styles.pressed]}
+                          onPress={() => void shareInviteLink()}
+                          accessibilityRole="button"
+                          accessibilityLabel="Share invite link"
+                        >
+                          <Ionicons name="share-outline" size={16} color={colors.primaryText} />
+                          <Text style={styles.inviteSecondaryButtonText}>Share</Text>
+                        </Pressable>
+                      </View>
+                      <Pressable
+                        style={({ pressed }) => [styles.inviteRegenerateButton, pressed && styles.pressed]}
+                        onPress={promptRegenerateInvite}
+                        disabled={inviteBusy}
+                        accessibilityRole="button"
+                      >
+                        {inviteBusy ? (
+                          <ActivityIndicator size="small" color={colors.danger} />
+                        ) : (
+                          <>
+                            <Ionicons name="refresh-outline" size={15} color={colors.danger} />
+                            <Text style={styles.inviteRegenerateText}>Regenerate code</Text>
+                          </>
+                        )}
+                      </Pressable>
+                    </>
+                  ) : (
+                    <Text style={styles.settingDescription}>
+                      Invite codes will appear after supabase_chat_requests_migration.sql is applied.
+                    </Text>
+                  )}
                 </View>
 
                 {/* ----------------------------- Appearance ---------------------------- */}
@@ -1591,6 +1713,79 @@ const styles = createThemedStyles(() => ({
     borderWidth: 1,
     borderColor: colors.border,
     padding: 16,
+  },
+  inviteCodeBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  inviteCodeLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1,
+    color: colors.textMuted,
+  },
+  inviteCodeText: {
+    fontSize: 19,
+    fontWeight: '800',
+    letterSpacing: 2,
+    color: colors.primaryText,
+  },
+  inviteActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 12,
+  },
+  invitePrimaryButton: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 42,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primary,
+  },
+  inviteSecondaryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    flex: 1,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  inviteSecondaryButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+  inviteRegenerateButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    alignSelf: 'flex-start',
+    marginTop: 12,
+    paddingVertical: 6,
+  },
+  inviteRegenerateText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.danger,
   },
   centerCard: {
     alignItems: 'center',

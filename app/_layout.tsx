@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Platform, View } from 'react-native';
+import { ActivityIndicator, Linking, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -8,6 +8,7 @@ import * as Notifications from 'expo-notifications';
 import type { Session } from '@supabase/supabase-js';
 
 import { fetchMyBlockedIds, isKnownBlocked } from '../lib/blocks';
+import { extractInviteCode } from '../lib/chatRequests';
 import { cleanupMediaCache } from '../lib/mediaCache';
 import { useLastSeenHeartbeat } from '../lib/lastSeen';
 import { ToastHost } from '../components/ToastHost';
@@ -47,6 +48,7 @@ function AppShell() {
   const { themeId } = useTheme();
   const [session, setSession] = useState<Session | null>(null);
   const [initializing, setInitializing] = useState(true);
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(null);
   const segments: string[] = useSegments();
   const router = useRouter();
   const recoveryInProgress = usePasswordRecoveryInProgress();
@@ -81,6 +83,22 @@ function AppShell() {
     return () => {
       mounted = false;
       authListener.subscription.unsubscribe();
+    };
+  }, []);
+
+  // Capture `varta://invite/<code>` deep links so they survive the login flow.
+  useEffect(() => {
+    let mounted = true;
+    const handleUrl = (url: string | null | undefined) => {
+      if (!url || !/\/invite(?:[/?#]|$)/i.test(url)) return;
+      const code = extractInviteCode(url);
+      if (code && mounted) setPendingInviteCode(code);
+    };
+    void Linking.getInitialURL().then(handleUrl).catch(() => {});
+    const subscription = Linking.addEventListener('url', ({ url }) => handleUrl(url));
+    return () => {
+      mounted = false;
+      subscription.remove();
     };
   }, []);
 
@@ -172,12 +190,18 @@ function AppShell() {
 
     if (!session && !inAuthGroup) {
       router.replace('/(auth)/login');
+    } else if (session && pendingInviteCode) {
+      const code = pendingInviteCode;
+      setPendingInviteCode(null);
+      if (!recoveryInProgress && segments[0] !== 'invite') {
+        router.replace({ pathname: '/invite/[code]', params: { code } });
+      }
     } else if (session && !recoveryInProgress && (inAuthGroup || onRootOrIndex)) {
       // While a password reset is awaiting `updateUser`, the recovery session
       // must stay on the reset screen (see lib/passwordRecovery.ts).
       router.replace('/(tabs)');
     }
-  }, [session, segments, initializing, recoveryInProgress, router]);
+  }, [session, segments, initializing, recoveryInProgress, pendingInviteCode, router]);
 
   return (
     <CallProvider>
@@ -194,6 +218,8 @@ function AppShell() {
           <Stack.Screen name="(auth)" />
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="chat/[userId]" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="contact/[userId]" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="invite/[code]" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen name="admin" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen
             name="call/[callId]"

@@ -57,6 +57,8 @@ export function useLastSeenHeartbeat(userId: string | null | undefined): void {
 export function usePeerLastSeenUpdates(
   peerId: string | null | undefined,
   onProfile: (profile: Profile) => void,
+  /** Distinguishes channels when multiple screens observe the same peer. */
+  channelPrefix = 'last-seen',
 ): void {
   const onProfileRef = useRef(onProfile);
   onProfileRef.current = onProfile;
@@ -64,31 +66,40 @@ export function usePeerLastSeenUpdates(
   useEffect(() => {
     if (!peerId) return;
     let active = true;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+    const topic = `${channelPrefix}:${peerId}`;
 
-    const channel = supabase
-      .channel(`last-seen:${peerId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'UPDATE',
-          schema: 'public',
-          table: 'profiles',
-          filter: `id=eq.${peerId}`,
-        },
-        () => {
-          if (!active) return;
-          void withProfileSource((table) =>
-            supabase.from(table).select('*').eq('id', peerId).maybeSingle(),
-          ).then(({ data }) => {
-            if (active && data) onProfileRef.current(data as Profile);
-          });
-        },
-      )
-      .subscribe();
+    // removeChannel() is async: on a fast remount the previous channel may
+    // still be in the client's registry, and calling .on() on it throws.
+    void (async () => {
+      const stale = supabase.getChannels().find((candidate) => candidate.topic === `realtime:${topic}`);
+      if (stale) await supabase.removeChannel(stale);
+      if (!active) return;
+      channel = supabase
+        .channel(topic)
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'profiles',
+            filter: `id=eq.${peerId}`,
+          },
+          () => {
+            if (!active) return;
+            void withProfileSource((table) =>
+              supabase.from(table).select('*').eq('id', peerId).maybeSingle(),
+            ).then(({ data }) => {
+              if (active && data) onProfileRef.current(data as Profile);
+            });
+          },
+        )
+        .subscribe();
+    })();
 
     return () => {
       active = false;
-      void supabase.removeChannel(channel);
+      if (channel) void supabase.removeChannel(channel);
     };
-  }, [peerId]);
+  }, [peerId, channelPrefix]);
 }

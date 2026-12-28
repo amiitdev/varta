@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef } from 'react';
 import {
   ActivityIndicator,
@@ -82,19 +82,20 @@ function LinkifiedText({
   const segments = useMemo(() => splitLinks(text), [text]);
 
   return (
-    <Text style={style}>
+    <Text style={style} maxFontSizeMultiplier={1.3}>
       {segments.map((segment, index) =>
         segment.type === 'link' && segment.href ? (
           <Text
             key={`${index}-${segment.href}`}
             style={linkStyle}
+            maxFontSizeMultiplier={1.3}
             onPress={() => void openExternalUrl(segment.href as string)}
             accessibilityRole="link"
           >
             {segment.text}
           </Text>
         ) : (
-          <Text key={index}>{segment.text}</Text>
+          <Text key={index} maxFontSizeMultiplier={1.3}>{segment.text}</Text>
         ),
       )}
     </Text>
@@ -260,12 +261,14 @@ export function MessageBubble({
                 <Text
                   style={[styles.replyQuoteAuthor, isOwn && styles.replyQuoteTextOwn]}
                   numberOfLines={1}
+                  maxFontSizeMultiplier={1.2}
                 >
                   {repliedMessage ? replyAuthorName : snapshot?.senderName || replyAuthorName}
                 </Text>
                 <Text
                   style={[styles.replyQuoteText, isOwn && styles.replyQuoteTextOwn]}
                   numberOfLines={2}
+                  maxFontSizeMultiplier={1.2}
                 >
                   {repliedMessage
                     ? replyPreview(repliedMessage)
@@ -275,7 +278,10 @@ export function MessageBubble({
             ) : null}
 
             {isDeleted ? (
-              <Text style={[styles.bubbleText, styles.deletedText, isOwn && styles.deletedTextOwn]}>
+              <Text
+                style={[styles.bubbleText, styles.deletedText, isOwn && styles.deletedTextOwn]}
+                maxFontSizeMultiplier={1.3}
+              >
                 {isOwn ? '🚫 You deleted this message' : '🚫 This message was deleted'}
               </Text>
             ) : null}
@@ -303,6 +309,25 @@ export function MessageBubble({
               accessibilityRole="button"
               accessibilityLabel="Message info and actions"
             >
+              {parsed.isForwarded && !isDeleted ? (
+                <View style={styles.forwardedLabel}>
+                  <Ionicons
+                    name="arrow-forward"
+                    size={11}
+                    color={isOwn ? 'rgba(255,255,255,0.78)' : colors.textMuted}
+                  />
+                  <Text
+                    style={[
+                      styles.forwardedText,
+                      isOwn && styles.forwardedTextOwn,
+                    ]}
+                    maxFontSizeMultiplier={1.1}
+                  >
+                    Forwarded
+                  </Text>
+                </View>
+              ) : null}
+
               {caption.length > 0 ? (
                 <LinkifiedText
                   text={parsed.text}
@@ -319,11 +344,14 @@ export function MessageBubble({
                 <View style={[styles.translatedBlock, hasMedia && styles.translatedBlockWithMedia]}>
                   <View style={styles.translatedHeader}>
                     <Ionicons name="language-outline" size={12} color={colors.primaryText} />
-                    <Text style={styles.translatedLabel}>
+                    <Text style={styles.translatedLabel} maxFontSizeMultiplier={1.2}>
                       {`Translated${translatedLanguage ? ` · ${translatedLanguage}` : ''}`}
                     </Text>
                   </View>
-                  <Text style={[styles.translatedText, isOwn && styles.bubbleTextOwn]}>
+                  <Text
+                    style={[styles.translatedText, isOwn && styles.bubbleTextOwn]}
+                    maxFontSizeMultiplier={1.3}
+                  >
                     {translatedText}
                   </Text>
                 </View>
@@ -337,7 +365,10 @@ export function MessageBubble({
                   <Ionicons name="star" size={12} color={colors.warning} accessibilityLabel="Starred" />
                 ) : null}
                 {isEdited ? (
-                  <Text style={[styles.editedLabel, isOwn && styles.bubbleTimeOwn]}>Edited</Text>
+                  <Text
+                    style={[styles.editedLabel, isOwn && styles.bubbleTimeOwn]}
+                    maxFontSizeMultiplier={1.1}
+                  >Edited</Text>
                 ) : null}
                 <Text
                   style={[styles.bubbleTime, isOwn && styles.bubbleTimeOwn]}
@@ -479,7 +510,7 @@ function CachedImageBubble({
             accessibilityLabel="Retry image download"
           >
             <Ionicons name="refresh" size={20} color={colors.primary} />
-            <Text style={styles.imageRetryText}>Tap to retry</Text>
+            <Text style={styles.imageRetryText} maxFontSizeMultiplier={1.1}>Tap to retry</Text>
           </Pressable>
         ) : (
           <ActivityIndicator color={colors.primary} />
@@ -516,43 +547,23 @@ function VideoBubble({ url, size }: { url: string; size: MediaSize }) {
     () => (local ? url : getExistingCachedMediaUri(url) ?? url),
     [url, local],
   );
-  const [cached, setCached] = useState(() => local || getExistingCachedMediaUri(url) != null);
   const [playing, setPlaying] = useState(false);
-  const cachingRef = useRef(false);
   const viewRef = useRef<VideoView>(null);
 
   const player = useVideoPlayer(initialSource, (videoPlayer) => {
     videoPlayer.loop = false;
   });
 
-  const cacheInBackground = useCallback(() => {
-    if (local || cached || cachingRef.current) return;
-    cachingRef.current = true;
-    void getCachedMediaUri(url, { kind: 'video' })
-      .then((cachedUri) => {
-        if (cachedUri && cachedUri !== url) setCached(true);
-      })
-      .catch((error) => {
-        console.warn('[chat] Background video cache failed:', error);
-      })
-      .finally(() => {
-        cachingRef.current = false;
-      });
-  }, [url, local, cached]);
-
-  // Stream from the remote URL immediately; cache it once playback starts so
-  // replays and the next visit read from the local file (within the cache cap).
   useEffect(() => {
     const playingSub = player.addListener('playingChange', ({ isPlaying }) => {
       setPlaying(isPlaying);
-      if (isPlaying) cacheInBackground();
     });
     const endedSub = player.addListener('playToEnd', () => setPlaying(false));
     return () => {
       playingSub.remove();
       endedSub.remove();
     };
-  }, [player, cacheInBackground]);
+  }, [player]);
 
   return (
     <View style={[styles.videoBubble, size]}>
@@ -583,12 +594,6 @@ function VideoBubble({ url, size }: { url: string; size: MediaSize }) {
         >
           <Ionicons name="play" size={30} color="#FFFFFF" />
         </Pressable>
-      ) : null}
-      {cached ? (
-        <View style={styles.videoCachedBadge} pointerEvents="none">
-          <Ionicons name="cloud-done-outline" size={12} color={colors.textOnPrimary} />
-          <Text style={styles.videoCachedText}>Cached</Text>
-        </View>
       ) : null}
     </View>
   );
@@ -768,6 +773,20 @@ const styles = createThemedStyles(() => ({
     color: colors.textMuted,
     marginRight: 1,
   },
+  forwardedLabel: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginBottom: 3,
+  },
+  forwardedText: {
+    fontSize: 11,
+    fontStyle: 'italic',
+    color: colors.textMuted,
+  },
+  forwardedTextOwn: {
+    color: 'rgba(255, 255, 255, 0.78)',
+  },
   ticks: {
     marginLeft: -1,
   },
@@ -836,22 +855,5 @@ const styles = createThemedStyles(() => ({
     backgroundColor: 'rgba(0, 0, 0, 0.55)',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  videoCachedBadge: {
-    position: 'absolute',
-    left: 8,
-    bottom: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(0, 0, 0, 0.72)',
-  },
-  videoCachedText: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: colors.textOnPrimary,
   },
 }));

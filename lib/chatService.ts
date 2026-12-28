@@ -127,11 +127,12 @@ export function canEditMessage(message: UIMessage, currentUserId: string | null)
 export function buildEditedContent(originalContent: string | null, newText: string): string {
   const text = newText.trim();
   const parsed = parseMessageContent(originalContent);
-  if (parsed.replyToMessageId || parsed.replyPreview) {
+  if (parsed.replyToMessageId || parsed.replyPreview || parsed.isForwarded) {
     return encodeEnvelope({
       text,
       replyToMessageId: parsed.replyToMessageId,
       replyPreview: parsed.replyPreview,
+      isForwarded: parsed.isForwarded,
     });
   }
   return text;

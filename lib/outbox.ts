@@ -75,6 +75,26 @@ export async function removeOutboxEntriesForPeer(peerId: string): Promise<void> 
   await persist();
 }
 
+/** Queued outgoing messages from `me` to `peerId`. */
+export async function getOutboxEntriesForPair(me: string, peerId: string): Promise<OutboxEntry[]> {
+  await ensureLoaded();
+  return (entries ?? []).filter(
+    (item) => item.senderId === me && item.receiverId === peerId,
+  );
+}
+
+/**
+ * Discards queued messages when permission is revoked (request declined or
+ * blocked) so the offline outbox can never retry an unauthorized send.
+ */
+export async function discardOutboxEntriesForPair(me: string, peerId: string): Promise<void> {
+  await ensureLoaded();
+  entries = (entries ?? []).filter(
+    (item) => !(item.senderId === me && item.receiverId === peerId),
+  );
+  await persist();
+}
+
 export async function updateOutboxEntry(
   tempId: string,
   patch: Partial<OutboxEntry>,

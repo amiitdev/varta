@@ -30,7 +30,18 @@ import type {
 } from 'react-native';
 
 import { encodeEnvelope, parseMessageContent, type ReplyPreview } from '../../lib/messageContent';
+import { forwardMessageToUsers } from '../../lib/forward';
 import { blockPeer, fetchMyBlockedIds, isBlockedBetween, unblockPeer } from '../../lib/blocks';
+import {
+  canRetryDeclinedRequest,
+  cancelChatRequest,
+  getRequestStatus,
+  MAX_INTRO_LENGTH,
+  respondToChatRequest,
+  sendChatRequest,
+  validateIntroMessage,
+  type ChatRequestState,
+} from '../../lib/chatRequests';
 import {
   clearChatForPeer,
   readChatPrefs,
@@ -46,9 +57,19 @@ import { ChatSearchBar, ChatSearchResults } from '../../components/ChatSearch';
 import { ImageLightbox } from '../../components/ImageLightbox';
 import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
 import { CallMenu } from '../../components/CallMenu';
-import { ProfilePhotoModal } from '../../components/ProfilePhotoModal';
+import { ForwardSheet } from '../../components/ForwardSheet';
 import { setActiveNativeChat } from '../../lib/nativeNotifications';
-import { enqueueOutbox, getOutboxEntries, isNetworkError, outboxEntryToMessage, removeOutboxEntry, updateOutboxEntry, type OutboxEntry } from '../../lib/outbox';
+import {
+  discardOutboxEntriesForPair,
+  enqueueOutbox,
+  getOutboxEntries,
+  getOutboxEntriesForPair,
+  isNetworkError,
+  outboxEntryToMessage,
+  removeOutboxEntry,
+  updateOutboxEntry,
+  type OutboxEntry,
+} from '../../lib/outbox';
 import { visibleAvatarUri } from '../../lib/privacy';
 import { getExistingCachedMediaUri } from '../../lib/mediaCache';
 import { withProfileSource } from '../../lib/profiles';
@@ -145,7 +166,11 @@ export default function ChatScreen() {
     const width = Math.min(240, Math.max(160, Math.round(windowWidth * 0.62)));
     return { width, height: Math.round(width * 0.75) };
   }, [windowWidth]);
-  const params = useLocalSearchParams<{ userId?: string | string[] }>();
+  const params = useLocalSearchParams<{
+    userId?: string | string[];
+    search?: string | string[];
+    via?: string | string[];
+  }>();
   const rawPeerId = params.userId;
   const peerId = Array.isArray(rawPeerId) ? rawPeerId[0] : rawPeerId;
 
@@ -185,19 +210,36 @@ export default function ChatScreen() {
   const [searchResults, setSearchResults] = useState<Message[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchActiveIndex, setSearchActiveIndex] = useState(0);
-  const [showPeerPhoto, setShowPeerPhoto] = useState(false);
+  const [forwardTarget, setForwardTarget] = useState<UIMessage | null>(null);
   const [myBlueTicks, setMyBlueTicks] = useState(true);
   const [clearedAt, setClearedAt] = useState<string | null>(null);
   const [blockedByMe, setBlockedByMe] = useState(false);
   const [blockedEitherWay, setBlockedEitherWay] = useState(false);
   const blockedRef = useRef(false);
+  const [requestState, setRequestState] = useState<ChatRequestState>({
+    status: 'none',
+    request: null,
+    canChat: false,
+    serverEnforced: true,
+    cooldownUntil: null,
+  });
+  const requestStateRef = useRef<ChatRequestState>(requestState);
+  requestStateRef.current = requestState;
+  const [requestLoading, setRequestLoading] = useState(true);
+  const [introText, setIntroText] = useState('');
+  const [requestBusy, setRequestBusy] = useState(false);
+  const [requestError, setRequestError] = useState<string | null>(null);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [callMenuOpen, setCallMenuOpen] = useState(false);
   const [blocking, setBlocking] = useState(false);
 
   const peerName = profileDisplayName(peer);
   const peerAvatarUri = peer ? visibleAvatarUri(me, peer) : null;
+  const canChat = !blockedEitherWay && requestState.canChat;
+  const canChatRef = useRef(canChat);
+  canChatRef.current = canChat;
   const flatListRef = useRef<FlatList<UIMessage>>(null);
+  const listAreaRef = useRef<ComponentRef<typeof View>>(null);
   const hiddenIdsRef = useRef<Set<string>>(new Set());
   const clearedAtRef = useRef<string | null>(null);
   const [selectedMessage, setSelectedMessage] = useState<UIMessage | null>(null);
@@ -221,7 +263,9 @@ export default function ChatScreen() {
   const jumpStartedRef = useRef<string | null>(null);
   const jumpRefiningRef = useRef(false);
   const jumpAttemptsRef = useRef(0);
-  const jumpSignRef = useRef(1);
+  // Increasing scroll offset on an inverted FlatList moves rows DOWN visually,
+  // so centering a row requires subtracting its vertical error.
+  const jumpSignRef = useRef(-1);
   const lastJumpErrorRef = useRef<number | null>(null);
   const rowRefs = useRef<Map<string, ComponentRef<typeof View>>>(new Map());
   const scrollOffsetRef = useRef(0);
@@ -230,6 +274,16 @@ export default function ChatScreen() {
   const jumpLatestAnim = useRef(new Animated.Value(0)).current;
   const jumpOldestAnim = useRef(new Animated.Value(0)).current;
   const arrowBobAnim = useRef(new Animated.Value(0)).current;
+
+  // Contact info's "Search" shortcut opens the chat's search bar directly.
+  useEffect(() => {
+    const param = Array.isArray(params.search) ? params.search[0] : params.search;
+    if (param === '1') {
+      setSearchOpen(true);
+      setSearchQuery('');
+      setSearchResults([]);
+    }
+  }, [params.search]);
 
   function isCreatedBeforeClear(createdAt: string): boolean {
     if (!clearedAtRef.current) return false;
@@ -341,7 +395,7 @@ export default function ChatScreen() {
   });
 
   function sendTypingEvent(typing: boolean) {
-    if (!me || blockedRef.current) return;
+    if (!me || blockedRef.current || !canChatRef.current) return;
     // Room channel broadcast ({ isTyping }, zero DB writes).
     sendRoomTyping(typing);
     // Inbox channel broadcast read by the Chats list's "typing…" preview.
@@ -360,6 +414,72 @@ export default function ChatScreen() {
   const { notifyTyping, stopTyping } = useTypingBroadcast(sendTypingEvent);
   useLastSeenHeartbeat(me);
   usePeerLastSeenUpdates(peerId, (updated) => setPeer(updated));
+
+  const loadRequestState = useCallback(async () => {
+    if (!me || !peerId) return;
+    try {
+      const next = await getRequestStatus(peerId);
+      const wasAllowed = requestStateRef.current.canChat;
+      setRequestState(next);
+      requestStateRef.current = next;
+      if (!next.canChat || blockedRef.current) {
+        await discardOutboxEntriesForPair(me, peerId);
+        setMessages((previous) => previous.filter((m) => m.localState !== 'pending'));
+      } else if (!wasAllowed) {
+        const queued = (await getOutboxEntriesForPair(me, peerId))
+          .filter((entry) => !isCreatedBeforeClear(entry.createdAt))
+          .map(outboxEntryToMessage);
+        if (queued.length > 0) {
+          setMessages((previous) => mergeMessages(previous, queued));
+        }
+      }
+    } catch (error) {
+      console.warn('[chat] Could not load chat request state:', error);
+    } finally {
+      setRequestLoading(false);
+    }
+  }, [me, peerId]);
+
+  useEffect(() => {
+    setRequestLoading(true);
+    void loadRequestState();
+  }, [loadRequestState]);
+
+  // Live permission transitions: the instant the recipient accepts or declines,
+  // the UI reveals or hides the composer and call controls.
+  useEffect(() => {
+    if (!me || !peerId) return;
+    let active = true;
+    const pair = [me, peerId].sort().join(':');
+    const handleChange = (payload: { new?: Record<string, unknown>; old?: Record<string, unknown> }) => {
+      if (!active) return;
+      const row = payload.new as { requester_id?: string; recipient_id?: string } | undefined;
+      if (row?.requester_id && row?.recipient_id) {
+        const other = row.requester_id === me ? row.recipient_id : row.requester_id;
+        if (other !== peerId) return;
+      }
+      void loadRequestState();
+    };
+    const channel = supabase
+      .channel(`chat-request:${pair}`)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_requests' }, handleChange)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_requests' }, handleChange)
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'chat_requests' }, handleChange)
+      .subscribe((status) => {
+        if (active && status === 'SUBSCRIBED') void loadRequestState();
+      });
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [me, peerId, loadRequestState]);
+
+  // Blocking invalidates the request permission and any queued offline sends.
+  useEffect(() => {
+    if (!me || !peerId || !blockedEitherWay) return;
+    void discardOutboxEntriesForPair(me, peerId);
+    setMessages((previous) => previous.filter((m) => m.localState !== 'pending'));
+  }, [me, peerId, blockedEitherWay]);
 
   // 1. Resolve the signed-in user.
   useEffect(() => {
@@ -462,7 +582,9 @@ export default function ChatScreen() {
         if (cancelled) return;
 
         const rows = ((data ?? []) as Message[]).filter(isVisibleMessage);
-        const queued = (await getOutboxEntries())
+        const queued = (requestStateRef.current.canChat && !blockedRef.current
+          ? await getOutboxEntries()
+          : [])
           .filter(
             (entry) =>
               entry.senderId === me &&
@@ -1082,7 +1204,7 @@ export default function ChatScreen() {
     if (!row) {
       // Not rendered yet: retry the coarse jump (with freshly measured averages)
       // until the target enters the render window.
-      if (jumpAttemptsRef.current < 12) {
+      if (jumpAttemptsRef.current < 20) {
         coarseScrollToIndex(list, messageId);
         scheduleRefine(messageId, 90);
       } else {
@@ -1091,19 +1213,17 @@ export default function ChatScreen() {
       return;
     }
 
-    const scrollNode = list.getScrollResponder?.()?.getScrollableNode?.() as
-      | ComponentRef<typeof View>
-      | null
-      | undefined;
-    if (!scrollNode) {
-      scheduleRefine(messageId, 80);
+    const listArea = listAreaRef.current;
+    if (!listArea || typeof listArea.measureInWindow !== 'function' || typeof row.measureInWindow !== 'function') {
+      if (jumpAttemptsRef.current < 20) scheduleRefine(messageId, 80);
+      else finishJump();
       return;
     }
-    scrollNode.measureInWindow((lx, ly, lw, lh) => {
+    listArea.measureInWindow((lx, ly, lw, lh) => {
       row.measureInWindow((rx, ry, rw, rh) => {
         if (pendingScrollIdRef.current !== messageId) return;
         const error = ry + rh / 2 - (ly + lh / 2);
-        if (Math.abs(error) <= 60 || jumpAttemptsRef.current >= 12) {
+        if (Math.abs(error) <= 60 || jumpAttemptsRef.current >= 20) {
           finishJump();
           return;
         }
@@ -1115,7 +1235,10 @@ export default function ChatScreen() {
           jumpSignRef.current *= -1;
         }
         lastJumpErrorRef.current = error;
-        const nextOffset = Math.max(0, scrollOffsetRef.current + jumpSignRef.current * error);
+        const nextOffset = Math.max(
+          0,
+          scrollOffsetRef.current + jumpSignRef.current * error * 0.85,
+        );
         scrollOffsetRef.current = nextOffset;
         list.scrollToOffset({ offset: nextOffset, animated: false });
         scheduleRefine(messageId, 70);
@@ -1132,7 +1255,7 @@ export default function ChatScreen() {
     if (jumpStartedRef.current === messageId) return true;
     jumpStartedRef.current = messageId;
     jumpAttemptsRef.current = 0;
-    jumpSignRef.current = 1;
+    jumpSignRef.current = -1;
     lastJumpErrorRef.current = null;
     highlightMessage(messageId);
     coarseScrollToIndex(list, messageId);
@@ -1216,7 +1339,7 @@ export default function ChatScreen() {
   }
 
   async function handleSend() {
-    if (sendingRef.current || !me || !peerId || blockedEitherWay) return;
+    if (sendingRef.current || !me || !peerId || blockedEitherWay || !canChat) return;
     if (editingTarget) {
       await saveEdit();
       return;
@@ -1353,7 +1476,7 @@ export default function ChatScreen() {
   }
 
   const flushOutbox = useCallback(async () => {
-    if (!me || !peerId || outboxFlushingRef.current) return;
+    if (!me || !peerId || outboxFlushingRef.current || !canChatRef.current) return;
     outboxFlushingRef.current = true;
     try {
       const allQueued = await getOutboxEntries();
@@ -1414,13 +1537,13 @@ export default function ChatScreen() {
   }, [me, peerId]);
 
   useEffect(() => {
-    if (!me || !peerId || !appActive) return;
+    if (!me || !peerId || !appActive || !canChat) return;
     const hasPending = messages.some((m) => m.localState === 'pending');
     if (!hasPending) return;
     void flushOutbox();
     const timer = setInterval(() => void flushOutbox(), 4000);
     return () => clearInterval(timer);
-  }, [me, peerId, appActive, messages, flushOutbox]);
+  }, [me, peerId, appActive, canChat, messages, flushOutbox]);
 
   function confirmDeleteChat() {
     if (!me || !peerId || deletingChat) return;
@@ -1510,13 +1633,164 @@ export default function ChatScreen() {
   }
 
   function handleStartCall(kind: CallKind) {
-    if (!peerId || !peer || blockedEitherWay) return;
+    if (!peerId || !peer || blockedEitherWay || !canChat) return;
     void startOutgoingCall(peerId, kind).catch((error) => {
       showAlert(
         'Could not start call',
         error instanceof Error ? error.message : 'Please try again.',
       );
     });
+  }
+
+  const viaInvite = Array.isArray(params.via) ? params.via[0] === 'invite' : params.via === 'invite';
+
+  async function handleSendChatRequest() {
+    if (!peerId || requestBusy || blockedEitherWay) return;
+    setRequestError(null);
+    try {
+      const intro = validateIntroMessage(introText);
+      setRequestBusy(true);
+      const row = await sendChatRequest(peerId, intro, viaInvite);
+      setIntroText('');
+      setRequestState({
+        status: 'pending_outgoing',
+        request: row,
+        canChat: false,
+        serverEnforced: true,
+        cooldownUntil: null,
+      });
+      requestStateRef.current = {
+        status: 'pending_outgoing',
+        request: row,
+        canChat: false,
+        serverEnforced: true,
+        cooldownUntil: null,
+      };
+      showToast('Chat request sent.', 'success', 'Done');
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Could not send chat request.');
+    } finally {
+      setRequestBusy(false);
+    }
+  }
+
+  function promptCancelRequest() {
+    const req = requestState.request;
+    if (!req || requestBusy) return;
+    confirmAction({
+      title: 'Cancel chat request?',
+      message: `Your request to ${peerName} will be removed.`,
+      confirmText: 'Cancel request',
+      destructive: true,
+      onConfirm: () => { void handleCancelRequest(req.id); },
+    });
+  }
+
+  async function handleCancelRequest(requestId: string) {
+    setRequestBusy(true);
+    try {
+      await cancelChatRequest(requestId);
+      setRequestState({
+        status: 'none',
+        request: null,
+        canChat: false,
+        serverEnforced: true,
+        cooldownUntil: null,
+      });
+      requestStateRef.current = {
+        status: 'none',
+        request: null,
+        canChat: false,
+        serverEnforced: true,
+        cooldownUntil: null,
+      };
+      showToast('Chat request cancelled.', 'success', 'Done');
+    } catch (error) {
+      showAlert('Could not cancel request', error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      setRequestBusy(false);
+    }
+  }
+
+  async function handleRespondRequest(decision: 'accepted' | 'declined') {
+    const req = requestState.request;
+    if (!req || requestBusy) return;
+    setRequestBusy(true);
+    try {
+      const updated = await respondToChatRequest(req.id, decision);
+      const next: ChatRequestState = {
+        status: decision,
+        request: updated,
+        canChat: decision === 'accepted',
+        serverEnforced: true,
+        cooldownUntil:
+          decision === 'declined'
+            ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+            : null,
+      };
+      setRequestState(next);
+      requestStateRef.current = next;
+      if (decision === 'declined' && me && peerId) {
+        await discardOutboxEntriesForPair(me, peerId);
+        setMessages((previous) => previous.filter((m) => m.localState !== 'pending'));
+      }
+      showToast(
+        decision === 'accepted' ? `You and ${peerName} can now chat.` : 'Chat request declined.',
+        'success',
+        'Done',
+      );
+    } catch (error) {
+      showAlert(
+        decision === 'accepted' ? 'Could not accept request' : 'Could not decline request',
+        error instanceof Error ? error.message : 'Please try again.',
+      );
+    } finally {
+      setRequestBusy(false);
+    }
+  }
+
+  function promptDeclineRequest() {
+    confirmAction({
+      title: 'Decline chat request?',
+      message: `${peerName} won't be able to message or call you. They can request again after 24 hours.`,
+      confirmText: 'Decline',
+      destructive: true,
+      onConfirm: () => { void handleRespondRequest('declined'); },
+    });
+  }
+
+  async function handleRetryDeclinedRequest() {
+    const req = requestState.request;
+    if (!peerId || !req || requestBusy) return;
+    setRequestBusy(true);
+    setRequestError(null);
+    try {
+      await cancelChatRequest(req.id);
+      const row = await sendChatRequest(peerId, null, viaInvite);
+      const next: ChatRequestState = {
+        status: 'pending_outgoing',
+        request: row,
+        canChat: false,
+        serverEnforced: true,
+        cooldownUntil: null,
+      };
+      setRequestState(next);
+      requestStateRef.current = next;
+      showToast('Chat request sent.', 'success', 'Done');
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Could not send chat request.');
+    } finally {
+      setRequestBusy(false);
+    }
+  }
+
+  async function handleForward(recipientIds: string[]) {
+    const target = forwardTarget;
+    if (!target || !me || recipientIds.length === 0) return;
+    const count = await forwardMessageToUsers(target, me, recipientIds);
+    if (count > 0) {
+      showToast(`Forwarded to ${count} ${count === 1 ? 'chat' : 'chats'}`, 'success', 'Done');
+    }
   }
 
   const messageById = useMemo(() => {
@@ -1643,7 +1917,7 @@ export default function ChatScreen() {
   }
 
   const canSend =
-    (text.trim().length > 0 || attachment != null) && !sending && !blockedEitherWay;
+    (text.trim().length > 0 || attachment != null) && !sending && !blockedEitherWay && canChat;
   const pinnedMessages = useMemo(() => {
     const result: Message[] = [];
     for (const id of [...pinnedIds].reverse()) {
@@ -1663,7 +1937,26 @@ export default function ChatScreen() {
   const pinnedBannerMessage = pinnedMessages[0] ?? null;
 
   const options: ChatOptionItem[] = [
-    { key: 'contact', label: 'View contact', icon: 'person-outline', onPress: () => { setOptionsOpen(false); setShowPeerPhoto(true); } },
+    {
+      key: 'search',
+      label: 'Search messages',
+      icon: 'search-outline',
+      onPress: () => {
+        setOptionsOpen(false);
+        setSearchOpen(true);
+        setSearchQuery('');
+        setSearchResults([]);
+      },
+    },
+    {
+      key: 'contact',
+      label: 'View contact',
+      icon: 'person-outline',
+      onPress: () => {
+        setOptionsOpen(false);
+        if (peerId) router.push({ pathname: '/contact/[userId]', params: { userId: peerId } });
+      },
+    },
     {
       key: 'pinned',
       label: `Pinned messages${pinnedMessages.length > 0 ? ` (${pinnedMessages.length})` : ''}`,
@@ -1692,7 +1985,8 @@ export default function ChatScreen() {
     },
   ];
   const displayError = loadError ?? profileError;
-  const showEmptyState = !loadingInitial && !displayError && messages.length === 0;
+  const showEmptyState =
+    !loadingInitial && !displayError && !requestLoading && canChat && messages.length === 0;
 
   // Prefer the freshest realtime version of the selected message.
   const activeSelected = selectedMessage
@@ -1719,110 +2013,211 @@ export default function ChatScreen() {
     ? Math.max(insets.top + 8, Math.min(selectedAnchor.y - 66, windowHeight - 360))
     : Math.max(insets.top + 72, 100);
 
+  const showPermissionCard =
+    !canChat &&
+    !blockedEitherWay &&
+    !requestLoading &&
+    !displayError &&
+    (requestState.status === 'none' || requestState.status === 'declined');
+
+  const declinedByMe =
+    requestState.status === 'declined' && requestState.request?.requester_id === me;
+
+  const permissionCard = showPermissionCard ? (
+    <View style={[styles.overlay, styles.gateOverlay]} pointerEvents="box-none">
+      <View style={[styles.gateCard, { paddingHorizontal: isCompact ? 18 : 24 }]}>
+        <View style={styles.gateIcon}>
+          <Ionicons
+            name={requestState.status === 'declined' ? 'hand-left-outline' : 'lock-closed-outline'}
+            size={28}
+            color={colors.primaryText}
+          />
+        </View>
+        {requestState.status === 'declined' ? (
+          <>
+            <Text style={styles.gateTitle}>Chat request declined</Text>
+            <Text style={styles.overlayText}>
+              {declinedByMe
+                ? canRetryDeclinedRequest(requestState.request)
+                  ? `You can send ${peerName} a new chat request now.`
+                  : `Wait 24 hours before sending ${peerName} another chat request.`
+                : `${peerName} declined your chat request. Messaging and calling are not available.`}
+            </Text>
+            {declinedByMe && canRetryDeclinedRequest(requestState.request) ? (
+              <Pressable
+                style={({ pressed }) => [styles.gatePrimaryButton, pressed && styles.pressed]}
+                disabled={requestBusy}
+                onPress={() => void handleRetryDeclinedRequest()}
+                accessibilityRole="button"
+              >
+                {requestBusy ? (
+                  <ActivityIndicator size="small" color={colors.textOnPrimary} />
+                ) : (
+                  <Text style={styles.gatePrimaryButtonText}>Send a new request</Text>
+                )}
+              </Pressable>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <Text style={styles.gateTitle}>Say hello before chatting</Text>
+            <Text style={styles.overlayText}>
+              Send a chat request to {peerName} before messaging or calling. You can include one short intro message.
+            </Text>
+            {viaInvite ? (
+              <Text style={styles.gateNote}>Opened from {peerName}'s invite link</Text>
+            ) : null}
+            <TextInput
+              style={styles.gateInput}
+              value={introText}
+              onChangeText={(value) => {
+                setIntroText(value);
+                setRequestError(null);
+              }}
+              placeholder="Intro message (optional)"
+              placeholderTextColor={colors.textMuted}
+              multiline
+              maxLength={MAX_INTRO_LENGTH}
+              editable={!requestBusy}
+              textAlignVertical="top"
+              accessibilityLabel="Optional text-only intro message"
+            />
+            <View style={styles.gateInputFooter}>
+              <Text style={styles.gateCounter}>{introText.length}/{MAX_INTRO_LENGTH} · Text only, no links</Text>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.gatePrimaryButton,
+                  pressed && styles.pressed,
+                  requestBusy && styles.disabled,
+                ]}
+                disabled={requestBusy}
+                onPress={() => void handleSendChatRequest()}
+                accessibilityRole="button"
+                accessibilityLabel="Send chat request"
+              >
+                {requestBusy ? (
+                  <ActivityIndicator size="small" color={colors.textOnPrimary} />
+                ) : (
+                  <>
+                    <Ionicons name="paper-plane-outline" size={16} color={colors.textOnPrimary} />
+                    <Text style={styles.gatePrimaryButtonText}>Send request</Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
+            {requestError ? <Text style={styles.gateError}>{requestError}</Text> : null}
+          </>
+        )}
+      </View>
+    </View>
+  ) : null;
+
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
-      {/* Header — two compact rows so name & last seen never get cut off */}
-      <View style={[styles.header, { paddingHorizontal: isCompact ? 6 : 10 }]}>
-        <View style={styles.headerRow}>
-          <Pressable
-            style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]}
-            onPress={() => {
-              if (router.canGoBack()) {
-                router.back();
-              } else {
-                router.replace('/(tabs)');
-              }
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Go back"
-            hitSlop={6}
-          >
-            <Ionicons name="chevron-back" size={20} color={colors.text} />
-          </Pressable>
+      {/* WhatsApp-style header: profile block on the left, call & menu on the right */}
+      <View style={[styles.header, { paddingHorizontal: isCompact ? 4 : 8 }]}>
+        <Pressable
+          style={({ pressed }) => [styles.headerIconButton, pressed && styles.pressed]}
+          onPress={() => {
+            if (router.canGoBack()) {
+              router.back();
+            } else {
+              router.replace('/(tabs)');
+            }
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+          hitSlop={6}
+        >
+          <Ionicons name="arrow-back" size={22} color={colors.text} />
+        </Pressable>
 
-          <Avatar
-            name={peer ? peerName : '?'}
-            uri={peerAvatarUri}
-            size={34}
-            onPress={() => setShowPeerPhoto(true)}
-          />
+        <Avatar
+          name={peer ? peerName : '?'}
+          uri={peerAvatarUri}
+          size={38}
+          onPress={() => {
+            if (peerId) {
+              router.push({
+                pathname: '/contact/[userId]',
+                params: { userId: peerId, online: peerOnline ? '1' : '0' },
+              });
+            }
+          }}
+          accessibilityLabel={`View ${peerName}'s contact info`}
+        />
 
+        <Pressable
+          style={({ pressed }) => [styles.headerProfile, pressed && styles.pressed]}
+          onPress={() => {
+            if (peerId) {
+              router.push({
+                pathname: '/contact/[userId]',
+                params: { userId: peerId, online: peerOnline ? '1' : '0' },
+              });
+            }
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={`View ${peerName}'s contact info`}
+          hitSlop={4}
+        >
           <Text style={styles.headerTitle} numberOfLines={1} maxFontSizeMultiplier={1.1}>
             {peer ? peerName : 'Chat'}
           </Text>
-
-          {/* WhatsApp-style compact call control: tap phone for voice, chevron for call options */}
-          <View style={styles.callGroup}>
-            <Pressable
-              style={({ pressed }) => [
-                styles.callMainButton,
-                pressed && styles.pressed,
-                (!peer || deletingChat || blockedEitherWay) && styles.disabled,
-              ]}
-              onPress={() => handleStartCall('voice')}
-              disabled={!peer || deletingChat || blockedEitherWay}
-              accessibilityRole="button"
-              accessibilityLabel={`Start voice call with ${peerName}`}
-              hitSlop={4}
-            >
-              <Ionicons name="call" size={18} color={colors.primaryText} />
-            </Pressable>
-            <Pressable
-              style={({ pressed }) => [
-                styles.callChevronButton,
-                pressed && styles.pressed,
-                (!peer || deletingChat || blockedEitherWay) && styles.disabled,
-              ]}
-              onPress={() => setCallMenuOpen(true)}
-              disabled={!peer || deletingChat || blockedEitherWay}
-              accessibilityRole="button"
-              accessibilityLabel={`More call options for ${peerName}`}
-              hitSlop={6}
-            >
-              <Ionicons name="chevron-down" size={12} color={colors.primaryText} />
-            </Pressable>
-          </View>
-
-          <Pressable
-            style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]}
-            onPress={() => {
-              setSearchOpen(true);
-              setSearchQuery('');
-              setSearchResults([]);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={`Search messages with ${peerName}`}
-            hitSlop={4}
+          <Text
+            style={[styles.headerSubtitle, (peerTyping || peerOnline) && styles.headerSubtitleOnline]}
+            numberOfLines={1}
+            maxFontSizeMultiplier={1.1}
           >
-            <Ionicons name="search" size={17} color={colors.text} />
-          </Pressable>
+            {peerTyping
+              ? 'typing…'
+              : peerOnline
+                ? 'Online'
+                : formatLastSeen(peer?.last_seen_at, peer?.hide_last_seen === true)}
+          </Text>
+        </Pressable>
 
+        {/* Tap phone for voice, chevron for call options */}
+        <View style={styles.callGroup}>
           <Pressable
             style={({ pressed }) => [
-              styles.headerButton,
-              styles.headerMenuButton,
+              styles.headerIconButton,
               pressed && styles.pressed,
+              (!peer || deletingChat || !canChat) && styles.disabled,
             ]}
-            onPress={() => setOptionsOpen(true)}
+            onPress={() => handleStartCall('voice')}
+            disabled={!peer || deletingChat || !canChat}
             accessibilityRole="button"
-            accessibilityLabel={`More options for ${peerName}`}
+            accessibilityLabel={`Start voice call with ${peerName}`}
             hitSlop={4}
           >
-            <Ionicons name="ellipsis-vertical" size={19} color={colors.text} />
+            <Ionicons name="call" size={20} color={colors.text} />
+          </Pressable>
+          <Pressable
+            style={({ pressed }) => [
+              styles.callChevronButton,
+              pressed && styles.pressed,
+              (!peer || deletingChat || !canChat) && styles.disabled,
+            ]}
+            onPress={() => setCallMenuOpen(true)}
+            disabled={!peer || deletingChat || !canChat}
+            accessibilityRole="button"
+            accessibilityLabel={`More call options for ${peerName}`}
+            hitSlop={6}
+          >
+            <Ionicons name="chevron-down" size={11} color={colors.text} />
           </Pressable>
         </View>
 
-        <Text
-          style={[styles.headerSubtitle, (peerTyping || peerOnline) && styles.headerSubtitleOnline]}
-          numberOfLines={1}
-          maxFontSizeMultiplier={1.1}
+        <Pressable
+          style={({ pressed }) => [styles.headerIconButton, pressed && styles.pressed]}
+          onPress={() => setOptionsOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={`More options for ${peerName}`}
+          hitSlop={4}
         >
-          {peerTyping
-            ? 'typing…'
-            : peerOnline
-              ? 'Online'
-              : formatLastSeen(peer?.last_seen_at, peer?.hide_last_seen === true)}
-        </Text>
+          <Ionicons name="ellipsis-vertical" size={20} color={colors.text} />
+        </Pressable>
       </View>
 
       {searchOpen ? (
@@ -1862,7 +2257,7 @@ export default function ChatScreen() {
             onSelect={(message) => void jumpToMessage(message.id)}
           />
         ) : (
-        <View style={styles.listArea}>
+        <View ref={listAreaRef} style={styles.listArea}>
           {pinnedBannerMessage ? (
             <View style={styles.pinnedBanner}>
               <Ionicons name="pin" size={15} color={colors.warning} />
@@ -2071,6 +2466,7 @@ export default function ChatScreen() {
               <Text style={styles.overlayText}>Say hi to {peer ? peerName : 'them'} 👋</Text>
             </View>
           ) : null}
+          {permissionCard}
         </View>
         )}
 
@@ -2207,65 +2603,156 @@ export default function ChatScreen() {
           </View>
         ) : null}
 
-        {/* Composer */}
-        <View
-          style={[
-            styles.composer,
-            { paddingHorizontal: isCompact ? 8 : Math.max(horizontalPadding, 12) },
-          ]}
-        >
-          <Pressable
-            style={({ pressed }) => [
-              styles.composerIconButton,
-              pressed && styles.pressed,
-              (sending || editingTarget != null || blockedEitherWay) && styles.disabled,
+        {canChat ? (
+          /* Composer */
+          <View
+            style={[
+              styles.composer,
+              { paddingHorizontal: isCompact ? 8 : Math.max(horizontalPadding, 12) },
             ]}
-            onPress={() => void pickAttachment()}
-            disabled={sending || editingTarget != null || blockedEitherWay}
-            accessibilityRole="button"
-            accessibilityLabel="Attach photo or video"
           >
-            <Ionicons name="attach" size={24} color={colors.primaryText} />
-          </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.composerIconButton,
+                pressed && styles.pressed,
+                (sending || editingTarget != null || !canChat) && styles.disabled,
+              ]}
+              onPress={() => void pickAttachment()}
+              disabled={sending || editingTarget != null || !canChat}
+              accessibilityRole="button"
+              accessibilityLabel="Attach photo or video"
+            >
+              <Ionicons name="attach" size={24} color={colors.primaryText} />
+            </Pressable>
 
-          <TextInput
-            ref={inputRef}
-            style={styles.composerInput}
-            value={text}
-            onChangeText={handleTextChange}
-            placeholder={editingTarget ? 'Edit message…' : 'Type a message…'}
-            placeholderTextColor={colors.textMuted}
-            multiline
-            maxLength={MAX_MESSAGE_LENGTH}
-            editable={!sending && !blockedEitherWay}
-            textAlignVertical="center"
-            keyboardAppearance="dark"
-            selectionColor={colors.primaryText}
-            cursorColor={colors.primaryText}
-          />
+            <TextInput
+              ref={inputRef}
+              style={styles.composerInput}
+              value={text}
+              onChangeText={handleTextChange}
+              placeholder={editingTarget ? 'Edit message…' : 'Type a message…'}
+              placeholderTextColor={colors.textMuted}
+              multiline
+              maxLength={MAX_MESSAGE_LENGTH}
+              editable={!sending && canChat}
+              textAlignVertical="center"
+              keyboardAppearance="dark"
+              selectionColor={colors.primaryText}
+              cursorColor={colors.primaryText}
+            />
 
-          <Pressable
-            style={({ pressed }) => [
-              styles.sendButton,
-              !canSend && styles.sendButtonDisabled,
-              pressed && canSend && styles.pressed,
+            <Pressable
+              style={({ pressed }) => [
+                styles.sendButton,
+                !canSend && styles.sendButtonDisabled,
+                pressed && canSend && styles.pressed,
+              ]}
+              onPress={() => void handleSend()}
+              disabled={!canSend}
+              accessibilityRole="button"
+              accessibilityLabel={editingTarget ? 'Save edited message' : 'Send message'}
+            >
+              {sending && !editingTarget ? (
+                <ActivityIndicator size="small" color={colors.textOnPrimary} />
+              ) : (
+                <Ionicons
+                  name={editingTarget ? 'checkmark' : 'send'}
+                  size={editingTarget ? 22 : 18}
+                  color={canSend ? colors.textOnPrimary : colors.textMuted}
+                />
+              )}
+            </Pressable>
+          </View>
+        ) : !blockedEitherWay && !requestLoading && requestState.request ? (
+          /* Pending request states: outgoing banner / incoming intro + actions */
+          <View
+            style={[
+              styles.gateBottom,
+              { paddingHorizontal: isCompact ? 8 : Math.max(horizontalPadding, 12) },
             ]}
-            onPress={() => void handleSend()}
-            disabled={!canSend}
-            accessibilityRole="button"
-            accessibilityLabel={editingTarget ? 'Save edited message' : 'Send message'}
           >
-            {sending && !editingTarget ? (
-              <ActivityIndicator size="small" color={colors.textOnPrimary} />
-            ) : (
-              <Ionicons
-                name={editingTarget ? 'checkmark' : 'send'}
-                size={editingTarget ? 22 : 18}
-                color={canSend ? colors.textOnPrimary : colors.textMuted}
-              />
-            )}
-          </Pressable>
-        </View>
+            {requestState.request.intro_message ? (
+              <View style={[
+                styles.gateIntroWrap,
+                requestState.status === 'pending_outgoing' ? styles.gateIntroOwn : null,
+              ]}>
+                <Text style={styles.gateIntroLabel}>
+                  {requestState.status === 'pending_outgoing' ? 'Request sent' : 'Intro message'}
+                </Text>
+                <View style={[
+                  styles.gateIntroBubble,
+                  requestState.status === 'pending_outgoing' ? styles.gateIntroBubbleOwn : null,
+                ]}>
+                  <Text style={styles.gateIntroText}>{requestState.request.intro_message}</Text>
+                </View>
+              </View>
+            ) : null}
+
+            {requestState.status === 'pending_outgoing' ? (
+              <View style={styles.gateBottomBar}>
+                <Ionicons name="time-outline" size={18} color={colors.primaryText} />
+                <Text style={styles.gateBottomText} numberOfLines={2}>
+                  Waiting for {peerName} to accept your request
+                </Text>
+                <Pressable
+                  style={({ pressed }) => [styles.gateSecondaryButton, pressed && styles.pressed]}
+                  disabled={requestBusy}
+                  onPress={promptCancelRequest}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel chat request"
+                >
+                  <Text style={styles.gateSecondaryButtonText}>Cancel</Text>
+                </Pressable>
+              </View>
+            ) : requestState.status === 'pending_incoming' ? (
+              <View style={styles.gateBottomBar}>
+                <Ionicons name="person-add-outline" size={18} color={colors.primaryText} />
+                <Text style={styles.gateBottomText} numberOfLines={2}>
+                  {peerName} wants to chat with you
+                </Text>
+              </View>
+            ) : null}
+
+            {requestState.status === 'pending_incoming' ? (
+              <View style={styles.gateActionRow}>
+                <Pressable
+                  style={({ pressed }) => [styles.gateAcceptButton, pressed && styles.pressed]}
+                  disabled={requestBusy}
+                  onPress={() => void handleRespondRequest('accepted')}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Accept chat request from ${peerName}`}
+                >
+                  {requestBusy ? (
+                    <ActivityIndicator size="small" color={colors.textOnPrimary} />
+                  ) : (
+                    <>
+                      <Ionicons name="checkmark" size={17} color={colors.textOnPrimary} />
+                      <Text style={styles.gateAcceptText}>Accept</Text>
+                    </>
+                  )}
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [styles.gateDeclineButton, pressed && styles.pressed]}
+                  disabled={requestBusy}
+                  onPress={promptDeclineRequest}
+                  accessibilityRole="button"
+                  accessibilityLabel="Decline chat request"
+                >
+                  <Text style={styles.gateDeclineText}>Decline</Text>
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [styles.gateBlockButton, pressed && styles.pressed]}
+                  disabled={requestBusy || blocking}
+                  onPress={confirmBlockPeer}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Block ${peerName}`}
+                >
+                  <Text style={styles.gateBlockText}>Block</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
       </KeyboardAvoidingView>
 
       {/* Floating reaction bar + message action sheet */}
@@ -2300,6 +2787,21 @@ export default function ChatScreen() {
             </View>
           ) : null}
           <View style={styles.actionSheet}>
+            {activeSelected &&
+            !activeSelectedDeleted &&
+            !activeSelected.localState ? (
+              <Pressable
+                style={styles.actionItem}
+                onPress={() => {
+                  const target = activeSelected;
+                  closeMessageMenu();
+                  setForwardTarget(target);
+                }}
+              >
+                <Ionicons name="arrow-forward-outline" size={20} color={colors.primaryText} />
+                <Text style={styles.actionText}>Forward</Text>
+              </Pressable>
+            ) : null}
             {activeSelected &&
             !activeSelectedDeleted &&
             !activeSelected.localState ? (
@@ -2386,12 +2888,12 @@ export default function ChatScreen() {
         }}
       />
 
-      {/* Profile photo viewer */}
-      <ProfilePhotoModal
-        visible={showPeerPhoto && peer != null}
-        profile={peer}
-        avatarUri={peerAvatarUri}
-        onClose={() => setShowPeerPhoto(false)}
+      {/* Forward message to other users */}
+      <ForwardSheet
+        visible={forwardTarget != null}
+        me={me}
+        onClose={() => setForwardTarget(null)}
+        onSend={handleForward}
       />
 
       {/* Tap-a-message info + actions popup */}
@@ -2409,6 +2911,7 @@ export default function ChatScreen() {
         onToggleStar={(message) => { setInfoMessage(null); void toggleStarMessage(message); }}
         onCopy={(message) => { setInfoMessage(null); void copyMessage(message); }}
         onTranslate={openTranslateForMessage}
+        onForward={(message) => { setInfoMessage(null); setForwardTarget(message); }}
         onReply={startReply}
         onEdit={startEdit}
         onDeleteForMe={(message) => { setInfoMessage(null); void deleteForMe(message); }}
@@ -2504,70 +3007,49 @@ const styles = createThemedStyles(() => ({
     opacity: 0.4,
   },
   header: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 8,
-    paddingVertical: 7,
+    paddingVertical: 6,
     backgroundColor: colors.surface,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
-    gap: 3,
+    gap: 4,
   },
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  headerButton: {
-    width: 30,
-    height: 30,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceRaised,
+  headerIconButton: {
+    width: 38,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  headerCallButton: {
-    backgroundColor: colors.primarySoft,
-    borderWidth: 1,
-    borderColor: 'rgba(110, 231, 183, 0.16)',
+  headerProfile: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'center',
+    gap: 1,
+    paddingHorizontal: 4,
   },
   callGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: radius.pill,
-    backgroundColor: colors.primarySoft,
-    borderWidth: 1,
-    borderColor: 'rgba(110, 231, 183, 0.16)',
-    overflow: 'hidden',
-  },
-  callMainButton: {
-    width: 30,
-    height: 30,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 0,
+    marginRight: 2,
   },
   callChevronButton: {
-    width: 16,
-    height: 30,
+    width: 18,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center',
-    borderLeftWidth: 1,
-    borderLeftColor: 'rgba(110, 231, 183, 0.16)',
-  },
-  headerMenuButton: {
-    backgroundColor: colors.surfaceRaised,
-    borderWidth: 1,
-    borderColor: colors.border,
   },
   headerTitle: {
-    flex: 1,
-    fontSize: 14.5,
+    fontSize: 16,
     fontWeight: '700',
     color: colors.text,
     maxFontSizeMultiplier: 1.1,
   },
   headerSubtitle: {
-    fontSize: 11.5,
+    fontSize: 12,
     color: colors.textMuted,
-    paddingLeft: 4,
     maxFontSizeMultiplier: 1.1,
   },
   headerSubtitleOnline: {
@@ -2903,4 +3385,123 @@ const styles = createThemedStyles(() => ({
   actionDanger: { color: colors.danger },
   actionCancel: { justifyContent: 'center', marginTop: 4, backgroundColor: colors.surfaceRaised },
   actionCancelText: { fontSize: 15, fontWeight: '700', color: colors.textMuted },
+  gateOverlay: { justifyContent: 'center', paddingHorizontal: 18 },
+  gateCard: {
+    width: '100%',
+    maxWidth: 420,
+    alignSelf: 'center',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 24,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  gateIcon: {
+    width: 58,
+    height: 58,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gateTitle: { fontSize: 18, fontWeight: '800', color: colors.text, textAlign: 'center' },
+  gateNote: { fontSize: 12.5, color: colors.primaryText },
+  gateInput: {
+    width: '100%',
+    minHeight: 74,
+    maxHeight: 130,
+    marginTop: 4,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.border,
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.text,
+  },
+  gateInputFooter: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  gateCounter: { flex: 1, fontSize: 11.5, color: colors.textMuted },
+  gatePrimaryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primary,
+  },
+  gatePrimaryButtonText: { fontSize: 14, fontWeight: '700', color: colors.textOnPrimary },
+  gateError: { fontSize: 12.5, color: colors.danger, textAlign: 'center' },
+  gateBottom: { gap: 10, paddingVertical: 10 },
+  gateIntroWrap: { alignItems: 'flex-start', gap: 4 },
+  gateIntroOwn: { alignItems: 'flex-end' },
+  gateIntroLabel: { fontSize: 11, fontWeight: '700', color: colors.textMuted, paddingHorizontal: 4 },
+  gateIntroBubble: {
+    maxWidth: '85%',
+    paddingVertical: 10,
+    paddingHorizontal: 13,
+    borderRadius: radius.lg,
+    backgroundColor: colors.peerBubble,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  gateIntroBubbleOwn: { backgroundColor: colors.ownBubble, borderColor: 'transparent' },
+  gateIntroText: { fontSize: 14, lineHeight: 20, color: colors.text },
+  gateBottomBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  gateBottomText: { flex: 1, fontSize: 13, color: colors.text },
+  gateSecondaryButton: { paddingVertical: 6, paddingHorizontal: 12, borderRadius: radius.pill, backgroundColor: colors.surfaceRaised },
+  gateSecondaryButtonText: { fontSize: 12.5, fontWeight: '700', color: colors.danger },
+  gateActionRow: { flexDirection: 'row', gap: 8 },
+  gateAcceptButton: {
+    flex: 1.2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 12,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primary,
+  },
+  gateAcceptText: { fontSize: 14, fontWeight: '700', color: colors.textOnPrimary },
+  gateDeclineButton: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  gateDeclineText: { fontSize: 14, fontWeight: '600', color: colors.text },
+  gateBlockButton: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.dangerSoft,
+  },
+  gateBlockText: { fontSize: 14, fontWeight: '600', color: colors.danger },
 }));

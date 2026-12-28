@@ -22,6 +22,7 @@ export interface MessageInfoSheetProps {
   onToggleStar: (message: UIMessage) => void;
   onCopy: (message: UIMessage) => void;
   onTranslate: (message: UIMessage) => void;
+  onForward: (message: UIMessage) => void;
   onReply: (message: UIMessage) => void;
   onEdit: (message: UIMessage) => void;
   onDeleteForMe: (message: UIMessage) => void;
@@ -54,6 +55,7 @@ export function MessageInfoSheet({
   onToggleStar,
   onCopy,
   onTranslate,
+  onForward,
   onReply,
   onEdit,
   onDeleteForMe,
@@ -107,6 +109,12 @@ export function MessageInfoSheet({
         label: 'Translate',
         icon: 'language-outline',
         onPress: () => onTranslate(message),
+      },
+      {
+        key: 'forward',
+        label: 'Forward',
+        icon: 'arrow-forward-outline',
+        onPress: () => onForward(message),
       },
       {
         key: 'reply',

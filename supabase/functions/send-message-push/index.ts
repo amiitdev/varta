@@ -1,8 +1,9 @@
 // Supabase Edge Function: send-message-push
 //
-// Called by the `on_message_insert_push` database trigger (via pg_net) whenever
-// a message is inserted. Reads the recipient's `notifications_enabled` flag and
-// `push_tokens`, then delivers an Expo push notification to their devices.
+// Called by the `on_message_insert_push` and `on_chat_request_insert_push`
+// database triggers (via pg_net). Reads the recipient's `notifications_enabled`
+// flag and `push_tokens`, then delivers an Expo push notification to their
+// devices — recipient only, never the sender.
 //
 // Required function secret:
 //   supabase secrets set PUSH_FUNCTION_SECRET=<same value stored in Supabase Vault>
@@ -25,6 +26,15 @@ type MessageRow = {
   media_type: 'image' | 'video' | null;
 };
 
+type ChatRequestRow = {
+  id: string;
+  requester_id: string;
+  recipient_id: string;
+  status: string;
+  intro_message: string | null;
+  via_invite: boolean;
+};
+
 type ProfileRow = {
   id: string;
   display_name: string | null;
@@ -41,6 +51,14 @@ function json(body: Record<string, unknown>, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+function displayName(profile: Pick<ProfileRow, 'display_name' | 'email'> | null): string {
+  return (
+    profile?.display_name?.trim() ||
+    profile?.email?.split('@')[0] ||
+    'Someone'
+  );
 }
 
 function messageBody(message: Pick<MessageRow, 'content' | 'media_type'>): string {
@@ -66,6 +84,36 @@ function messageBody(message: Pick<MessageRow, 'content' | 'media_type'>): strin
   return 'New message';
 }
 
+async function isBlockedPair(
+  admin: ReturnType<typeof createClient>,
+  userA: string,
+  userB: string,
+): Promise<boolean> {
+  const { data: blocks } = await admin
+    .from('blocks')
+    .select('id')
+    .or(
+      `and(blocker_id.eq.${userA},blocked_id.eq.${userB}),` +
+        `and(blocker_id.eq.${userB},blocked_id.eq.${userA})`,
+    )
+    .limit(1);
+  return Boolean(blocks && blocks.length > 0);
+}
+
+async function canChat(
+  admin: ReturnType<typeof createClient>,
+  userA: string,
+  userB: string,
+): Promise<boolean> {
+  const { data, error } = await admin.rpc('can_chat_between', {
+    p_user_a: userA,
+    p_user_b: userB,
+  });
+  // If the migration is not applied yet, fall back to the block check only.
+  if (error) return !(await isBlockedPair(admin, userA, userB));
+  return data === true;
+}
+
 Deno.serve(async (request) => {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
 
@@ -74,66 +122,90 @@ Deno.serve(async (request) => {
     return json({ error: 'Unauthorized' }, 401);
   }
 
-  let payload: { messageId?: unknown };
+  let payload: { messageId?: unknown; requestId?: unknown };
   try {
     payload = await request.json();
   } catch {
     return json({ error: 'Invalid JSON body' }, 400);
   }
   const messageId = typeof payload.messageId === 'string' ? payload.messageId : '';
-  if (!messageId) return json({ error: 'Missing messageId' }, 400);
+  const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+  if (!messageId && !requestId) return json({ error: 'Missing messageId or requestId' }, 400);
 
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  const { data: message, error: messageError } = await admin
-    .from('messages')
-    .select('id, sender_id, receiver_id, content, media_type')
-    .eq('id', messageId)
-    .maybeSingle<MessageRow>();
-  if (messageError || !message) return json({ error: 'Message not found' }, 404);
+  let actorId: string;
+  let recipientId: string;
+  let title: string;
+  let body: string;
+  let data: Record<string, unknown>;
 
-  // Never notify either side of a block (checks both directions).
-  const { data: blocks } = await admin
-    .from('blocks')
-    .select('id')
-    .or(
-      `and(blocker_id.eq.${message.sender_id},blocked_id.eq.${message.receiver_id}),` +
-        `and(blocker_id.eq.${message.receiver_id},blocked_id.eq.${message.sender_id})`,
-    )
-    .limit(1);
-  if (blocks && blocks.length > 0) {
-    return json({ ok: true, skipped: 'blocked' });
+  if (requestId) {
+    const { data: row, error } = await admin
+      .from('chat_requests')
+      .select('id, requester_id, recipient_id, status, intro_message, via_invite')
+      .eq('id', requestId)
+      .maybeSingle<ChatRequestRow>();
+    if (error || !row) return json({ error: 'Chat request not found' }, 404);
+    if (row.status !== 'pending') return json({ ok: true, skipped: 'request already answered' });
+
+    actorId = row.requester_id;
+    recipientId = row.recipient_id;
+    if (await isBlockedPair(admin, actorId, recipientId)) {
+      return json({ ok: true, skipped: 'blocked' });
+    }
+
+    const { data: requester } = await admin
+      .from('profiles')
+      .select('id, display_name, email')
+      .eq('id', actorId)
+      .maybeSingle<ProfileRow>();
+    const name = displayName(requester ?? null);
+    title = `${name} sent you a chat request`;
+    const intro = row.intro_message?.trim();
+    body = intro ? intro.slice(0, 160) : 'Tap to accept or decline';
+    data = { peerId: actorId, requestId: row.id, screen: 'chat-request' };
+  } else {
+    const { data: message, error: messageError } = await admin
+      .from('messages')
+      .select('id, sender_id, receiver_id, content, media_type')
+      .eq('id', messageId)
+      .maybeSingle<MessageRow>();
+    if (messageError || !message) return json({ error: 'Message not found' }, 404);
+
+    actorId = message.sender_id;
+    recipientId = message.receiver_id;
+    if (!(await canChat(admin, actorId, recipientId))) {
+      return json({ ok: true, skipped: 'no chat permission' });
+    }
+
+    const { data: sender } = await admin
+      .from('profiles')
+      .select('id, display_name, email')
+      .eq('id', actorId)
+      .maybeSingle<ProfileRow>();
+    title = displayName(sender ?? null);
+    body = messageBody(message);
+    data = { peerId: actorId, messageId: message.id, screen: 'chat' };
   }
 
-  const [{ data: receiver }, { data: sender }, { data: tokens }] = await Promise.all([
+  const [{ data: recipient }, { data: tokens }] = await Promise.all([
     admin
       .from('profiles')
       .select('id, display_name, email, notifications_enabled')
-      .eq('id', message.receiver_id)
+      .eq('id', recipientId)
       .maybeSingle<ProfileRow>(),
-    admin
-      .from('profiles')
-      .select('id, display_name, email')
-      .eq('id', message.sender_id)
-      .maybeSingle<ProfileRow>(),
-    admin.from('push_tokens').select('expo_token').eq('user_id', message.receiver_id),
+    admin.from('push_tokens').select('expo_token').eq('user_id', recipientId),
   ]);
 
-  if (!receiver || receiver.notifications_enabled === false) {
+  if (!recipient || recipient.notifications_enabled === false) {
     return json({ ok: true, skipped: 'notifications disabled' });
   }
 
   const tokenRows = (tokens ?? []) as PushTokenRow[];
   if (tokenRows.length === 0) return json({ ok: true, skipped: 'no push tokens' });
-
-  const senderName =
-    sender?.display_name?.trim() ||
-    sender?.email?.split('@')[0] ||
-    'Someone';
-  const title = senderName;
-  const body = messageBody(message);
 
   const expoMessages = tokenRows.map(({ expo_token }) => ({
     to: expo_token,
@@ -142,11 +214,7 @@ Deno.serve(async (request) => {
     body,
     priority: 'high',
     channelId: 'varta-messages',
-    data: {
-      peerId: message.sender_id,
-      messageId: message.id,
-      screen: 'chat',
-    },
+    data,
   }));
 
   try {

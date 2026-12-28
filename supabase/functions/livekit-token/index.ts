@@ -166,6 +166,16 @@ Deno.serve(async (request: Request) => {
     return json({ error: 'You are not a participant in this call.' }, 403);
   }
 
+  // Server-enforced chat permission: no LiveKit room token without an accepted
+  // chat request and an unblocked pair (migration #9).
+  const { data: allowed, error: permissionError } = await admin.rpc('can_chat_between', {
+    p_user_a: call.caller_id,
+    p_user_b: call.callee_id,
+  });
+  if (!permissionError && allowed !== true) {
+    return json({ error: 'An accepted chat request is required before calling.' }, 403);
+  }
+
   // The caller may join while ringing (waiting room experience); the callee
   // may only join after accepting. Finished calls can never be joined.
   if (call.status !== 'ringing' && call.status !== 'accepted') {
