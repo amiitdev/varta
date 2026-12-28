@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ComponentRef } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   AppState,
   FlatList,
   KeyboardAvoidingView,
@@ -19,7 +21,13 @@ import * as Clipboard from 'expo-clipboard';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import type { StyleProp, TextInputInstance, TextStyle } from 'react-native';
+import type {
+  NativeScrollEvent,
+  NativeSyntheticEvent,
+  StyleProp,
+  TextInputInstance,
+  TextStyle,
+} from 'react-native';
 
 import { encodeEnvelope, parseMessageContent, type ReplyPreview } from '../../lib/messageContent';
 import { blockPeer, fetchMyBlockedIds, isBlockedBetween, unblockPeer } from '../../lib/blocks';
@@ -37,6 +45,7 @@ import { Avatar } from '../../components/Avatar';
 import { ChatSearchBar, ChatSearchResults } from '../../components/ChatSearch';
 import { ImageLightbox } from '../../components/ImageLightbox';
 import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
+import { CallMenu } from '../../components/CallMenu';
 import { ProfilePhotoModal } from '../../components/ProfilePhotoModal';
 import { setActiveNativeChat } from '../../lib/nativeNotifications';
 import { enqueueOutbox, getOutboxEntries, isNetworkError, outboxEntryToMessage, removeOutboxEntry, updateOutboxEntry, type OutboxEntry } from '../../lib/outbox';
@@ -183,6 +192,7 @@ export default function ChatScreen() {
   const [blockedEitherWay, setBlockedEitherWay] = useState(false);
   const blockedRef = useRef(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [callMenuOpen, setCallMenuOpen] = useState(false);
   const [blocking, setBlocking] = useState(false);
 
   const peerName = profileDisplayName(peer);
@@ -208,6 +218,18 @@ export default function ChatScreen() {
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingScrollIdRef = useRef<string | null>(null);
+  const jumpStartedRef = useRef<string | null>(null);
+  const jumpRefiningRef = useRef(false);
+  const jumpAttemptsRef = useRef(0);
+  const jumpSignRef = useRef(1);
+  const lastJumpErrorRef = useRef<number | null>(null);
+  const rowRefs = useRef<Map<string, ComponentRef<typeof View>>>(new Map());
+  const scrollOffsetRef = useRef(0);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+  const [showJumpOldest, setShowJumpOldest] = useState(false);
+  const jumpLatestAnim = useRef(new Animated.Value(0)).current;
+  const jumpOldestAnim = useRef(new Animated.Value(0)).current;
+  const arrowBobAnim = useRef(new Animated.Value(0)).current;
 
   function isCreatedBeforeClear(createdAt: string): boolean {
     if (!clearedAtRef.current) return false;
@@ -223,10 +245,13 @@ export default function ChatScreen() {
     return true;
   }
 
-  function scrollToNewest() {
+  function scrollToNewest(animated = false) {
     pendingScrollIdRef.current = null;
+    jumpStartedRef.current = null;
     requestAnimationFrame(() => {
-      flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+      flatListRef.current?.scrollToOffset({ offset: 0, animated });
+      scrollOffsetRef.current = 0;
+      setShowJumpLatest(false);
     });
   }
 
@@ -650,11 +675,49 @@ export default function ChatScreen() {
     setPeerTyping(false);
   }, [me, peerId]);
 
+  // Floating scroll arrows: gentle bobbing animation + fade-in/out visibility.
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(arrowBobAnim, {
+          toValue: -5,
+          duration: 850,
+          useNativeDriver: true,
+        }),
+        Animated.timing(arrowBobAnim, {
+          toValue: 0,
+          duration: 850,
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [arrowBobAnim]);
+
+  useEffect(() => {
+    Animated.timing(jumpLatestAnim, {
+      toValue: showJumpLatest ? 1 : 0,
+      duration: 180,
+      useNativeDriver: true,
+    }).start();
+  }, [jumpLatestAnim, showJumpLatest]);
+
+  useEffect(() => {
+    Animated.timing(jumpOldestAnim, {
+      toValue: showJumpOldest ? 1 : 0,
+      duration: 180,
+      useNativeDriver: true,
+    }).start();
+  }, [jumpOldestAnim, showJumpOldest]);
+
   // Clear pending timers on unmount.
   useEffect(() => {
     return () => {
       if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      pendingScrollIdRef.current = null;
+      jumpStartedRef.current = null;
     };
   }, []);
 
@@ -948,20 +1011,140 @@ export default function ChatScreen() {
     }, 1400);
   }
 
+  function finishJump() {
+    pendingScrollIdRef.current = null;
+    jumpStartedRef.current = null;
+    jumpRefiningRef.current = false;
+    lastJumpErrorRef.current = null;
+  }
+
+  function scheduleRefine(messageId: string, delay: number) {
+    jumpRefiningRef.current = false;
+    setTimeout(() => refineJumpToMessage(messageId), delay);
+  }
+
+  function handleListScroll(event: NativeSyntheticEvent<NativeScrollEvent>) {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    scrollOffsetRef.current = contentOffset.y;
+    // Inverted FlatList: offset 0 = newest message (bottom), max offset = oldest (top).
+    setShowJumpLatest(contentOffset.y > 60);
+    setShowJumpOldest(
+      contentOffset.y + layoutMeasurement.height < contentSize.height - 60 || hasMore,
+    );
+  }
+
+  /** Loads remaining older history (up to 10 pages) and scrolls to the uppermost message. */
+  async function scrollToOldest() {
+    finishJump();
+    if (!me || !peerId) return;
+    let oldest = messagesRef.current[messagesRef.current.length - 1]?.created_at;
+    let hasOlderPages = hasMore;
+    for (let page = 0; page < 10 && hasOlderPages; page++) {
+      if (!oldest) break;
+      const { data, error } = await supabase
+        .from('messages')
+        .select('*')
+        .or(
+          `and(sender_id.eq.${me},receiver_id.eq.${peerId}),and(sender_id.eq.${peerId},receiver_id.eq.${me})`,
+        )
+        .order('created_at', { ascending: false })
+        .lt('created_at', oldest)
+        .limit(PAGE_SIZE);
+      if (error || !data || data.length === 0) break;
+      const rows = data as Message[];
+      setMessages((previous) => mergeMessages(previous, rows.filter(isVisibleMessage)));
+      const pageOldest = rows[rows.length - 1]?.created_at;
+      if (!pageOldest || rows.length < PAGE_SIZE || isCreatedBeforeClear(pageOldest)) {
+        hasOlderPages = false;
+        setHasMore(false);
+        break;
+      }
+      oldest = pageOldest;
+    }
+    setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 120);
+  }
+
+  function coarseScrollToIndex(list: FlatList<UIMessage>, messageId: string) {
+    const index = messagesRef.current.findIndex((message) => message.id === messageId);
+    if (index < 0) return;
+    list.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+  }
+
+  /** Measures the target row and corrects the scroll offset until it is centered. */
+  function refineJumpToMessage(messageId: string) {
+    if (pendingScrollIdRef.current !== messageId || jumpRefiningRef.current) return;
+    const list = flatListRef.current;
+    if (!list) return;
+    jumpRefiningRef.current = true;
+    jumpAttemptsRef.current += 1;
+
+    const row = rowRefs.current.get(messageId);
+    if (!row) {
+      // Not rendered yet: retry the coarse jump (with freshly measured averages)
+      // until the target enters the render window.
+      if (jumpAttemptsRef.current < 12) {
+        coarseScrollToIndex(list, messageId);
+        scheduleRefine(messageId, 90);
+      } else {
+        finishJump();
+      }
+      return;
+    }
+
+    const scrollNode = list.getScrollResponder?.()?.getScrollableNode?.() as
+      | ComponentRef<typeof View>
+      | null
+      | undefined;
+    if (!scrollNode) {
+      scheduleRefine(messageId, 80);
+      return;
+    }
+    scrollNode.measureInWindow((lx, ly, lw, lh) => {
+      row.measureInWindow((rx, ry, rw, rh) => {
+        if (pendingScrollIdRef.current !== messageId) return;
+        const error = ry + rh / 2 - (ly + lh / 2);
+        if (Math.abs(error) <= 60 || jumpAttemptsRef.current >= 12) {
+          finishJump();
+          return;
+        }
+        // Flip direction if the previous correction moved the target further away.
+        if (
+          lastJumpErrorRef.current != null &&
+          Math.abs(error) > Math.abs(lastJumpErrorRef.current) + 40
+        ) {
+          jumpSignRef.current *= -1;
+        }
+        lastJumpErrorRef.current = error;
+        const nextOffset = Math.max(0, scrollOffsetRef.current + jumpSignRef.current * error);
+        scrollOffsetRef.current = nextOffset;
+        list.scrollToOffset({ offset: nextOffset, animated: false });
+        scheduleRefine(messageId, 70);
+      });
+    });
+  }
+
   /** Attempts an instant jump to a message; returns false if the list isn't ready yet. */
   function attemptScrollToMessage(messageId: string): boolean {
     const list = flatListRef.current;
     if (!list) return false;
     const index = messagesRef.current.findIndex((message) => message.id === messageId);
     if (index < 0) return false;
-    list.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+    if (jumpStartedRef.current === messageId) return true;
+    jumpStartedRef.current = messageId;
+    jumpAttemptsRef.current = 0;
+    jumpSignRef.current = 1;
+    lastJumpErrorRef.current = null;
     highlightMessage(messageId);
-    pendingScrollIdRef.current = null;
+    coarseScrollToIndex(list, messageId);
+    scheduleRefine(messageId, 100);
     return true;
   }
 
   function scrollToOriginal(messageId: string) {
-    pendingScrollIdRef.current = messageId;
+    if (pendingScrollIdRef.current !== messageId) {
+      pendingScrollIdRef.current = messageId;
+      jumpStartedRef.current = null;
+    }
     if (attemptScrollToMessage(messageId)) return;
     // The message list unmounts while search results are shown, so retry as soon
     // as it mounts (and once more after layout settles) to jump directly to it.
@@ -990,9 +1173,7 @@ export default function ChatScreen() {
       offset: Math.max(0, info.index * info.averageItemLength),
       animated: false,
     });
-    setTimeout(() => {
-      if (pendingScrollIdRef.current === pendingId) attemptScrollToMessage(pendingId);
-    }, 120);
+    scheduleRefine(pendingId, 100);
   }
 
   const clearAttachment = useCallback(() => {
@@ -1448,14 +1629,15 @@ export default function ChatScreen() {
         .lt('created_at', oldest)
         .limit(PAGE_SIZE);
       if (error || !data || data.length === 0) break;
-      const rows = (data as Message[]).filter(isVisibleMessage);
+      const pageRows = data as Message[];
+      const rows = pageRows.filter(isVisibleMessage);
       setMessages((previous) => mergeMessages(previous, rows));
       if (rows.some((row) => row.id === id)) {
         setTimeout(() => scrollToOriginal(id), 150);
         return;
       }
-      oldest = rows[rows.length - 1]?.created_at ?? oldest;
-      if (rows.length < PAGE_SIZE) break;
+      oldest = pageRows[pageRows.length - 1]?.created_at ?? oldest;
+      if (pageRows.length < PAGE_SIZE) break;
     }
     showToast('This message is older than the loaded history.', 'info', 'Search');
   }
@@ -1569,37 +1751,37 @@ export default function ChatScreen() {
             {peer ? peerName : 'Chat'}
           </Text>
 
-          <Pressable
-            style={({ pressed }) => [
-              styles.headerButton,
-              styles.headerCallButton,
-              pressed && styles.pressed,
-              (!peer || deletingChat) && styles.disabled,
-            ]}
-            onPress={() => handleStartCall('voice')}
-            disabled={!peer || deletingChat || blockedEitherWay}
-            accessibilityRole="button"
-            accessibilityLabel={`Start voice call with ${peerName}`}
-            hitSlop={4}
-          >
-            <Ionicons name="call" size={16} color={colors.primaryText} />
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.headerButton,
-              styles.headerCallButton,
-              pressed && styles.pressed,
-              (!peer || deletingChat) && styles.disabled,
-            ]}
-            onPress={() => handleStartCall('video')}
-            disabled={!peer || deletingChat || blockedEitherWay}
-            accessibilityRole="button"
-            accessibilityLabel={`Start video call with ${peerName}`}
-            hitSlop={4}
-          >
-            <Ionicons name="videocam" size={17} color={colors.primaryText} />
-          </Pressable>
+          {/* WhatsApp-style compact call control: tap phone for voice, chevron for call options */}
+          <View style={styles.callGroup}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.callMainButton,
+                pressed && styles.pressed,
+                (!peer || deletingChat || blockedEitherWay) && styles.disabled,
+              ]}
+              onPress={() => handleStartCall('voice')}
+              disabled={!peer || deletingChat || blockedEitherWay}
+              accessibilityRole="button"
+              accessibilityLabel={`Start voice call with ${peerName}`}
+              hitSlop={4}
+            >
+              <Ionicons name="call" size={18} color={colors.primaryText} />
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.callChevronButton,
+                pressed && styles.pressed,
+                (!peer || deletingChat || blockedEitherWay) && styles.disabled,
+              ]}
+              onPress={() => setCallMenuOpen(true)}
+              disabled={!peer || deletingChat || blockedEitherWay}
+              accessibilityRole="button"
+              accessibilityLabel={`More call options for ${peerName}`}
+              hitSlop={6}
+            >
+              <Ionicons name="chevron-down" size={12} color={colors.primaryText} />
+            </Pressable>
+          </View>
 
           <Pressable
             style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]}
@@ -1714,6 +1896,8 @@ export default function ChatScreen() {
             data={messages}
             inverted
             keyExtractor={(item) => item.id}
+            onScroll={handleListScroll}
+            scrollEventThrottle={16}
             onScrollToIndexFailed={handleScrollToIndexFailed}
             renderItem={({ item, index }) => {
               const parsedReplyId = parseMessageContent(item.content).replyToMessageId;
@@ -1724,7 +1908,12 @@ export default function ChatScreen() {
               const showDateChip =
                 !olderMessage || dayKey(olderMessage.created_at) !== dayKey(item.created_at);
               return (
-                <View>
+                <View
+                  ref={(node) => {
+                    if (node) rowRefs.current.set(item.id, node);
+                    else rowRefs.current.delete(item.id);
+                  }}
+                >
                   {showDateChip ? (
                     <View style={styles.dateChipWrap} pointerEvents="none">
                       <Text style={styles.dateChip} maxFontSizeMultiplier={1}>
@@ -1776,6 +1965,77 @@ export default function ChatScreen() {
             }
             showsVerticalScrollIndicator={false}
           />
+
+          {/* WhatsApp-style animated arrows: jump to uppermost / latest message */}
+          <View style={styles.jumpArrowsWrap} pointerEvents="box-none">
+            <Animated.View
+              pointerEvents={showJumpOldest ? 'auto' : 'none'}
+              style={[
+                styles.jumpArrowPosition,
+                styles.jumpArrowUppermost,
+                {
+                  opacity: jumpOldestAnim,
+                  transform: [
+                    {
+                      scale: jumpOldestAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.7, 1],
+                        extrapolate: 'clamp',
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <Pressable
+                onPress={() => void scrollToOldest()}
+                style={({ pressed }) => [styles.jumpArrowButton, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Scroll to uppermost message"
+                hitSlop={6}
+              >
+                <Animated.View
+                  style={{
+                    transform: [{ translateY: Animated.multiply(arrowBobAnim, -1) }],
+                  }}
+                >
+                  <Ionicons name="arrow-up" size={19} color={colors.primaryText} />
+                </Animated.View>
+              </Pressable>
+            </Animated.View>
+
+            <Animated.View
+              pointerEvents={showJumpLatest ? 'auto' : 'none'}
+              style={[
+                styles.jumpArrowPosition,
+                styles.jumpArrowLatest,
+                {
+                  opacity: jumpLatestAnim,
+                  transform: [
+                    {
+                      scale: jumpLatestAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.7, 1],
+                        extrapolate: 'clamp',
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <Pressable
+                onPress={() => scrollToNewest(true)}
+                style={({ pressed }) => [styles.jumpArrowButton, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Scroll to latest message"
+                hitSlop={6}
+              >
+                <Animated.View style={{ transform: [{ translateY: arrowBobAnim }] }}>
+                  <Ionicons name="arrow-down" size={19} color={colors.primaryText} />
+                </Animated.View>
+              </Pressable>
+            </Animated.View>
+          </View>
 
           {loadingInitial ? (
             <View style={styles.overlay} pointerEvents="none">
@@ -2213,6 +2473,14 @@ export default function ChatScreen() {
         options={options}
         onClose={() => setOptionsOpen(false)}
       />
+
+      <CallMenu
+        visible={callMenuOpen}
+        peerName={peerName}
+        onVoiceCall={() => handleStartCall('voice')}
+        onVideoCall={() => handleStartCall('video')}
+        onClose={() => setCallMenuOpen(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -2261,6 +2529,29 @@ const styles = createThemedStyles(() => ({
     borderWidth: 1,
     borderColor: 'rgba(110, 231, 183, 0.16)',
   },
+  callGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: radius.pill,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: 'rgba(110, 231, 183, 0.16)',
+    overflow: 'hidden',
+  },
+  callMainButton: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  callChevronButton: {
+    width: 16,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderLeftWidth: 1,
+    borderLeftColor: 'rgba(110, 231, 183, 0.16)',
+  },
   headerMenuButton: {
     backgroundColor: colors.surfaceRaised,
     borderWidth: 1,
@@ -2285,6 +2576,34 @@ const styles = createThemedStyles(() => ({
   },
   listArea: {
     flex: 1,
+  },
+  jumpArrowsWrap: {
+    position: 'absolute',
+    right: 12,
+    bottom: 14,
+    width: 40,
+    height: 104,
+  },
+  jumpArrowPosition: {
+    position: 'absolute',
+    right: 0,
+  },
+  jumpArrowLatest: { bottom: 0 },
+  jumpArrowUppermost: { bottom: 54 },
+  jumpArrowButton: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(18, 22, 30, 0.92)',
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
   },
   pinnedBanner: {
     flexDirection: 'row',

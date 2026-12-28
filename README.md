@@ -5,7 +5,7 @@
 **A private, real-time 1-on-1 chat & calling app — WhatsApp-style experience, 100% free-tier stack.**
 
 [![Latest Release](https://img.shields.io/github/v/release/amiitdev/varta?label=latest%20release&color=6EE7B7&style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
-[![Version](https://img.shields.io/badge/app%20version-1.3.4%20%28code%2015%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
+[![Version](https://img.shields.io/badge/app%20version-1.3.5%20%28code%2016%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
 [![Expo](https://img.shields.io/badge/Expo-~58.1.5-000000?logo=expo&style=for-the-badge)](https://expo.dev)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88.2-61DAFB?logo=react&style=for-the-badge)](https://reactnative.dev)
 [![Supabase](https://img.shields.io/badge/Supabase-Auth%20%2B%20Postgres%20%2B%20Realtime-3ECF8E?logo=supabase&style=for-the-badge)](https://supabase.com)
@@ -21,14 +21,14 @@
 
 ## ⬇️ Download — Latest Release
 
-**`v1.3.4` (versionCode 15)** is the latest released version.
+**`v1.3.5` (versionCode 16)** is the latest released version.
 
 | | |
 | --- | --- |
-| **Release notes & APK** | [**Download varta-v1.3.4.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
+| **Release notes & APK** | [**Download varta-v1.3.5.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
 | **Package** | `com.varta.chat` · Android 7.0+ (API 24+) |
 | **Signing** | `CN=Expo Chat` · SHA-256 `75fa269cb67068d3cf24a69afe3ac0cab72375caf7f9e113cc2a94cae6a01ad0` |
-| **Install from laptop** | `adb install -r varta-v1.3.4.apk` |
+| **Install from laptop** | `adb install -r varta-v1.3.5.apk` |
 
 > Keep the same release key for future updates (`android/keystore.properties` + `android/app/expo-chat-release.keystore`, both gitignored).
 
@@ -39,7 +39,8 @@
 ### 💬 Real-time 1-on-1 conversations
 - Instant messaging over **Supabase Realtime** (`postgres_changes`) with pagination (50 messages/page) and ID-based deduplication so optimistic sends, HTTP responses, and realtime events never duplicate.
 - **WhatsApp-style bubble interactions:** tap a message (or its timestamp/caption) or its **⋮ three-dot button** for **Message info** (sender, exact date & time, status, attachment, edits) plus **Pin**, **Star**, **Copy**, **Translate**, quick reactions, **Reply**, **Edit** (own, within 15 minutes), **Delete for Me** and **Delete for Everyone**. Both delete options ask **"Are you sure?"** before deleting. Long-press opens the floating emoji reaction bar.
-- **Date separators & search:** WhatsApp-style `TODAY` / `YESTERDAY` / `28 DECEMBER 2026` pills between days, short day+month beside older message times, and an in-chat **search** bar (magnifying glass) that searches the full conversation with highlighted matches, result count, next/previous navigation and tap-to-jump that scrolls directly to the matched message.
+- **Date separators & search:** WhatsApp-style `TODAY` / `YESTERDAY` / `28 DECEMBER 2026` pills between days, short day+month beside older message times, and an in-chat **search** bar (magnifying glass) that searches the full conversation with highlighted matches, result count, next/previous navigation and tap-to-jump that scrolls directly to and highlights the matched message (even in long, variable-height histories).
+- **Animated jump arrows:** floating bobbing ↓ and ↑ buttons let you jump straight to the **latest message** or to the **uppermost (oldest) message**, loading remaining history when needed.
 - **Pinned & starred messages:** pinned banner at the top of the chat, tap-to-jump, plus **Pinned messages** and **Starred messages** lists in the chat header ⋮ menu (per-user, synced via account metadata).
 - **Translate:** auto-detects the source language and translates into any of 100+ languages (defaults to device language), with a language picker and an optional **Auto-translate messages** switch that shows inline translations under incoming messages.
 - **Delivery ticks:** single grey ✓ (sent / offline), double grey ✓✓ (delivered), double blue ✓✓ (read) with a blue-ticks privacy toggle.
@@ -52,7 +53,7 @@
 - Cached remote media (`expo-file-system` with size/age eviction), full-screen **pinch/double-tap zoomable** photo viewer, and an inline `expo-video` player with native controls + PiP (tap the play button to open the video in **fullscreen**; tap its ⋮ button, timestamp/caption or long-press for message info and actions).
 
 ### 📞 Voice & video calling
-- Phone / camera buttons in every chat header launch a **global incoming-call card** with caller avatar, repeating vibration, Accept and Decline.
+- **WhatsApp-style compact call control:** one phone button (tap for voice call) with a small chevron dropdown for **Voice call / Video call**, freeing header space; calls launch a **global incoming-call card** with caller avatar, repeating vibration, Accept and Decline.
 - **LiveKit Cloud WebRTC** call screen with duration timer, mute, camera toggle, speaker routing, local PiP preview, 45 s ring timeout, busy auto-decline, and remote hang-up handling.
 - Room-scoped 2-hour tokens minted by the `livekit-token` Edge Function — API secrets never ship in the app.
 
@@ -241,6 +242,6 @@ Bump `"version"` in `app.json`, `"versionCode"` in `app.json` **and** `android/a
 
 <div align="center">
 
-**Varta** · Built with Expo, Supabase, LiveKit & Cloudinary · [**Latest release v1.3.4**](https://github.com/amiitdev/varta/releases/latest)
+**Varta** · Built with Expo, Supabase, LiveKit & Cloudinary · [**Latest release v1.3.5**](https://github.com/amiitdev/varta/releases/latest)
 
 </div>
