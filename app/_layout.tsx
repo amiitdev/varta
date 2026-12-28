@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Platform, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -8,6 +9,7 @@ import type { Session } from '@supabase/supabase-js';
 
 import { fetchMyBlockedIds, isKnownBlocked } from '../lib/blocks';
 import { cleanupMediaCache } from '../lib/mediaCache';
+import { useLastSeenHeartbeat } from '../lib/lastSeen';
 import { ToastHost } from '../components/ToastHost';
 import { CallProvider } from '../lib/CallContext';
 import { configureLiveKitGlobals } from '../lib/livekitAudio';
@@ -30,12 +32,14 @@ configureLiveKitGlobals();
 
 export default function RootLayout() {
   return (
-    <ThemeProvider>
-      <SafeAreaProvider>
-        <StatusBar style="light" />
-        <AppShell />
-      </SafeAreaProvider>
-    </ThemeProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <ThemeProvider>
+        <SafeAreaProvider>
+          <StatusBar style="light" />
+          <AppShell />
+        </SafeAreaProvider>
+      </ThemeProvider>
+    </GestureHandlerRootView>
   );
 }
 
@@ -47,6 +51,7 @@ function AppShell() {
   const router = useRouter();
   const recoveryInProgress = usePasswordRecoveryInProgress();
   useIncomingDeliverySync(session?.user.id ?? null);
+  useLastSeenHeartbeat(session?.user.id);
 
   // 1. Auth state listener + one-time cache cleanup.
   useEffect(() => {

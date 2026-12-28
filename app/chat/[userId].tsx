@@ -15,6 +15,7 @@ import {
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
@@ -22,20 +23,31 @@ import type { StyleProp, TextInputInstance, TextStyle } from 'react-native';
 
 import { encodeEnvelope, parseMessageContent, type ReplyPreview } from '../../lib/messageContent';
 import { blockPeer, fetchMyBlockedIds, isBlockedBetween, unblockPeer } from '../../lib/blocks';
-import { clearChatForPeer, readChatPrefs, saveChatPrefs } from '../../lib/chatPrefs';
+import {
+  clearChatForPeer,
+  readChatPrefs,
+  saveChatPrefs,
+  type ChatPrefs,
+} from '../../lib/chatPrefs';
 import { showToast } from '../../lib/toast';
 import { showAlert, confirmAction } from '../../lib/alert';
 import { useCall } from '../../lib/CallContext';
 import type { CallKind } from '../../lib/calls';
 import { Avatar } from '../../components/Avatar';
+import { ChatSearchBar, ChatSearchResults } from '../../components/ChatSearch';
+import { ImageLightbox } from '../../components/ImageLightbox';
 import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
 import { ProfilePhotoModal } from '../../components/ProfilePhotoModal';
 import { setActiveNativeChat } from '../../lib/nativeNotifications';
 import { enqueueOutbox, getOutboxEntries, isNetworkError, outboxEntryToMessage, removeOutboxEntry, updateOutboxEntry, type OutboxEntry } from '../../lib/outbox';
 import { visibleAvatarUri } from '../../lib/privacy';
+import { getExistingCachedMediaUri } from '../../lib/mediaCache';
 import { withProfileSource } from '../../lib/profiles';
 import { MessageBubble, type MediaSize, type MessageAnchor } from '../../components/MessageBubble';
+import { MessageInfoSheet } from '../../components/MessageInfoSheet';
+import { MessageListSheet } from '../../components/MessageListSheet';
 import { ReactionBar, ReactionDetailsModal } from '../../components/ReactionBar';
+import { TranslateModal } from '../../components/TranslateModal';
 import {
   buildEditedContent,
   canEditMessage,
@@ -49,10 +61,21 @@ import {
   useTypingBroadcast,
 } from '../../lib/chatService';
 import { toPickedAttachment, uploadMediaToCloudinary, validatePickedMedia } from '../../lib/cloudinary';
-import { formatBytes, profileDisplayName } from '../../lib/format';
+import {
+  dayKey,
+  formatBytes,
+  formatDateSeparator,
+  formatLastSeen,
+  formatMessageInfoTime,
+  formatShortDate,
+  messagePreview,
+  profileDisplayName,
+} from '../../lib/format';
+import { useLastSeenHeartbeat, usePeerLastSeenUpdates } from '../../lib/lastSeen';
 import { useResponsiveLayout } from '../../lib/layout';
 import { supabase } from '../../lib/supabase';
 import { colors, radius, createThemedStyles } from '../../lib/theme';
+import { getDeviceLanguage, languageName, translateText } from '../../lib/translate';
 import type { MediaType, Message, PickedAttachment, Profile, UIMessage } from '../../lib/types';
 import { useTheme } from '../../lib/ThemeContext';
 
@@ -120,6 +143,8 @@ export default function ChatScreen() {
   const [me, setMe] = useState<string | null>(null);
   const [peer, setPeer] = useState<Profile | null>(null);
   const [messages, setMessages] = useState<UIMessage[]>([]);
+  const messagesRef = useRef<UIMessage[]>([]);
+  messagesRef.current = messages;
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore, setHasMore] = useState(false);
@@ -145,7 +170,12 @@ export default function ChatScreen() {
   const peerInboxChannelRef = useRef<RealtimeChannel | null>(null);
   const peerTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [lightboxUri, setLightboxUri] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ uri: string; messageId: string } | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<Message[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
   const [showPeerPhoto, setShowPeerPhoto] = useState(false);
   const [myBlueTicks, setMyBlueTicks] = useState(true);
   const [clearedAt, setClearedAt] = useState<string | null>(null);
@@ -162,12 +192,22 @@ export default function ChatScreen() {
   const clearedAtRef = useRef<string | null>(null);
   const [selectedMessage, setSelectedMessage] = useState<UIMessage | null>(null);
   const [selectedAnchor, setSelectedAnchor] = useState<MessageAnchor | null>(null);
+  const [infoMessage, setInfoMessage] = useState<UIMessage | null>(null);
+  const [translateTarget, setTranslateTarget] = useState<UIMessage | null>(null);
+  const [listSheet, setListSheet] = useState<'pinned' | 'starred' | null>(null);
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [starredIds, setStarredIds] = useState<string[]>([]);
+  const [autoTranslate, setAutoTranslate] = useState(false);
+  const [translateLanguage, setTranslateLanguage] = useState<string>(getDeviceLanguage);
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const autoTranslatePendingRef = useRef<Set<string>>(new Set());
   const [reactionDetails, setReactionDetails] = useState<{ messageId: string; emoji: string } | null>(null);
   const [isFocused, setIsFocused] = useState(false);
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
   const readSyncRef = useRef(false);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingScrollIdRef = useRef<string | null>(null);
 
   function isCreatedBeforeClear(createdAt: string): boolean {
     if (!clearedAtRef.current) return false;
@@ -184,9 +224,25 @@ export default function ChatScreen() {
   }
 
   function scrollToNewest() {
+    pendingScrollIdRef.current = null;
     requestAnimationFrame(() => {
       flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
     });
+  }
+
+  function applyPrefs(prefs: ChatPrefs) {
+    setPinnedIds(prefs.pinnedMessageIds);
+    setStarredIds(prefs.starredMessageIds);
+    setAutoTranslate(prefs.autoTranslate);
+    setTranslateLanguage(prefs.translateLanguage ?? getDeviceLanguage());
+  }
+
+  async function patchPrefs(patch: Partial<ChatPrefs>): Promise<ChatPrefs> {
+    const { data } = await supabase.auth.getUser();
+    const next: ChatPrefs = { ...readChatPrefs(data.user), ...patch };
+    await saveChatPrefs(next);
+    applyPrefs(next);
+    return next;
   }
 
   /* ------------------------- Realtime room handlers ------------------------- */
@@ -277,6 +333,8 @@ export default function ChatScreen() {
   }
 
   const { notifyTyping, stopTyping } = useTypingBroadcast(sendTypingEvent);
+  useLastSeenHeartbeat(me);
+  usePeerLastSeenUpdates(peerId, (updated) => setPeer(updated));
 
   // 1. Resolve the signed-in user.
   useEffect(() => {
@@ -288,6 +346,7 @@ export default function ChatScreen() {
         const userId = data.session?.user.id ?? null;
         setMe(userId);
         const prefs = readChatPrefs(data.session?.user);
+        applyPrefs(prefs);
         hiddenIdsRef.current = new Set(prefs.hiddenMessageIds);
         const savedClearedAt = peerId ? prefs.clears[peerId] ?? null : null;
         clearedAtRef.current = savedClearedAt;
@@ -507,6 +566,7 @@ export default function ChatScreen() {
           isBlockedBetween(me, peerId),
         ]).then(([prefs, mine, either]) => {
           if (!active) return;
+          applyPrefs(prefs);
           const nextClearedAt = prefs.clears[peerId] ?? null;
           setBlockedByMe(mine.includes(peerId));
           blockedRef.current = either;
@@ -610,6 +670,73 @@ export default function ChatScreen() {
     setSelectedAnchor(anchor ?? null);
   }
 
+  function openInfoMenu(message: UIMessage) {
+    closeMessageMenu();
+    setInfoMessage(message);
+  }
+
+  async function togglePinMessage(message: UIMessage) {
+    const wasPinned = pinnedIds.includes(message.id);
+    const next = wasPinned
+      ? pinnedIds.filter((id) => id !== message.id)
+      : [...pinnedIds, message.id].slice(-200);
+    try {
+      await patchPrefs({ pinnedMessageIds: next });
+      showToast(wasPinned ? 'Message unpinned.' : 'Message pinned.', 'success', wasPinned ? 'Unpinned' : 'Pinned');
+    } catch {
+      showToast('Could not update pinned messages.', 'error', 'Error');
+    }
+  }
+
+  async function toggleStarMessage(message: UIMessage) {
+    const wasStarred = starredIds.includes(message.id);
+    const next = wasStarred
+      ? starredIds.filter((id) => id !== message.id)
+      : [...starredIds, message.id].slice(-200);
+    try {
+      await patchPrefs({ starredMessageIds: next });
+      showToast(wasStarred ? 'Star removed.' : 'Message starred.', 'success', wasStarred ? 'Unstarred' : 'Starred');
+    } catch {
+      showToast('Could not update starred messages.', 'error', 'Error');
+    }
+  }
+
+  async function copyMessage(message: UIMessage) {
+    const parsed = parseMessageContent(message.content);
+    const value = parsed.text.trim() || (message.media_type === 'image' ? '🖼️ Photo' : message.media_type === 'video' ? '🎬 Video' : '');
+    if (!value) return;
+    try {
+      await Clipboard.setStringAsync(value);
+      showToast('Copied to clipboard.', 'success', 'Copied');
+    } catch {
+      showToast('Could not copy message.', 'error', 'Copy failed');
+    }
+  }
+
+  function openTranslateForMessage(message: UIMessage) {
+    setInfoMessage(null);
+    setTranslateTarget(message);
+  }
+
+  async function updateTranslateLanguage(code: string) {
+    setTranslateLanguage(code);
+    setTranslations({});
+    try {
+      await patchPrefs({ translateLanguage: code });
+    } catch {
+      // Keep the in-memory language even if saving fails.
+    }
+  }
+
+  async function updateAutoTranslate(enabled: boolean) {
+    setAutoTranslate(enabled);
+    try {
+      await patchPrefs({ autoTranslate: enabled, translateLanguage });
+    } catch {
+      // Keep the in-memory state even if saving fails.
+    }
+  }
+
   function handleToggleReaction(message: UIMessage, emoji: string) {
     if (!me || message.localState) return;
     if (parseMessageContent(message.content).isDeleted) return;
@@ -653,6 +780,7 @@ export default function ChatScreen() {
     }
     if (editingTarget) cancelEdit();
     closeMessageMenu();
+    setInfoMessage(null);
     setReplyTarget(message);
     setTimeout(() => inputRef.current?.focus(), 60);
   }
@@ -673,6 +801,7 @@ export default function ChatScreen() {
     draftBeforeEditRef.current = text;
     stopTyping();
     closeMessageMenu();
+    setInfoMessage(null);
     setReplyTarget(null);
     setAttachment(null);
     setEditingTarget(message);
@@ -734,7 +863,21 @@ export default function ChatScreen() {
     }
   }
 
-  async function deleteForMe(message: UIMessage) {
+  function deleteForMe(message: UIMessage) {
+    if (!me) return;
+    confirmAction({
+      title: 'Delete message for me?',
+      message: 'Are you sure? This message will be hidden from this chat on your device only.',
+      confirmText: 'Delete for me',
+      destructive: true,
+      onConfirm: () => {
+        // Let the info/actions modal dismiss before showing the native alert.
+        setTimeout(() => void performDeleteForMe(message), 80);
+      },
+    });
+  }
+
+  async function performDeleteForMe(message: UIMessage) {
     if (!me) return;
     try {
       const { data } = await supabase.auth.getSession();
@@ -756,7 +899,21 @@ export default function ChatScreen() {
     }
   }
 
-  async function deleteForEveryone(message: UIMessage) {
+  function deleteForEveryone(message: UIMessage) {
+    if (!me || message.sender_id !== me) return;
+    confirmAction({
+      title: 'Delete message for everyone?',
+      message:
+        'Are you sure? This message will be deleted for both you and the recipient and cannot be undone.',
+      confirmText: 'Delete for everyone',
+      destructive: true,
+      onConfirm: () => {
+        setTimeout(() => void performDeleteForEveryone(message), 80);
+      },
+    });
+  }
+
+  async function performDeleteForEveryone(message: UIMessage) {
     if (!me || message.sender_id !== me) return;
     try {
       const updated = await deleteMessageForEveryone(message.id);
@@ -782,16 +939,60 @@ export default function ChatScreen() {
     }
   }
 
-  function scrollToOriginal(messageId: string) {
-    const index = messages.findIndex((message) => message.id === messageId);
-    if (index < 0) return;
-    flatListRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 });
+  function highlightMessage(messageId: string) {
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     setHighlightId(messageId);
     highlightTimerRef.current = setTimeout(() => {
       setHighlightId(null);
       highlightTimerRef.current = null;
-    }, 1100);
+    }, 1400);
+  }
+
+  /** Attempts an instant jump to a message; returns false if the list isn't ready yet. */
+  function attemptScrollToMessage(messageId: string): boolean {
+    const list = flatListRef.current;
+    if (!list) return false;
+    const index = messagesRef.current.findIndex((message) => message.id === messageId);
+    if (index < 0) return false;
+    list.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+    highlightMessage(messageId);
+    pendingScrollIdRef.current = null;
+    return true;
+  }
+
+  function scrollToOriginal(messageId: string) {
+    pendingScrollIdRef.current = messageId;
+    if (attemptScrollToMessage(messageId)) return;
+    // The message list unmounts while search results are shown, so retry as soon
+    // as it mounts (and once more after layout settles) to jump directly to it.
+    requestAnimationFrame(() => {
+      if (pendingScrollIdRef.current === messageId) attemptScrollToMessage(messageId);
+    });
+    setTimeout(() => {
+      if (pendingScrollIdRef.current === messageId) attemptScrollToMessage(messageId);
+    }, 180);
+  }
+
+  useEffect(() => {
+    if (searchOpen) return;
+    const pendingId = pendingScrollIdRef.current;
+    if (pendingId) attemptScrollToMessage(pendingId);
+  }, [searchOpen, messages]);
+
+  function handleScrollToIndexFailed(info: {
+    index: number;
+    highestMeasuredFrameIndex: number;
+    averageItemLength: number;
+  }) {
+    const pendingId = pendingScrollIdRef.current;
+    if (!pendingId) return;
+    flatListRef.current?.scrollToOffset({
+      offset: Math.max(0, info.index * info.averageItemLength),
+      animated: false,
+    });
+    setTimeout(() => {
+      if (pendingScrollIdRef.current === pendingId) attemptScrollToMessage(pendingId);
+    }, 120);
   }
 
   const clearAttachment = useCallback(() => {
@@ -1146,10 +1347,153 @@ export default function ChatScreen() {
     return map;
   }, [messages, replyCache]);
 
+  // Auto-translate the most recent incoming text messages when enabled.
+  useEffect(() => {
+    if (!autoTranslate || !translateLanguage || !peerId) return;
+    const candidates = messages
+      .filter((m) =>
+        m.sender_id === peerId &&
+        !m.localState &&
+        !parseMessageContent(m.content).isDeleted &&
+        parseMessageContent(m.content).text.trim().length > 0,
+      )
+      .slice(0, 12);
+
+    for (const message of candidates) {
+      const key = `${message.id}:${translateLanguage}`;
+      if (translations[key] || autoTranslatePendingRef.current.has(key)) continue;
+      autoTranslatePendingRef.current.add(key);
+      void translateText(parseMessageContent(message.content).text.trim(), translateLanguage)
+        .then((result) => {
+          setTranslations((prev) => ({ ...prev, [key]: result.text }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          autoTranslatePendingRef.current.delete(key);
+        });
+    }
+  }, [autoTranslate, translateLanguage, peerId, messages, translations]);
+
+  // Full-conversation search (not limited to the currently loaded page).
+  useEffect(() => {
+    if (!searchOpen || !searchQuery.trim() || !me || !peerId) {
+      setSearchResults([]);
+      setSearchActiveIndex(0);
+      setSearchLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchLoading(true);
+    const query = searchQuery.trim();
+    const needle = query.toLowerCase();
+    const filterText = (m: Message) =>
+      isVisibleMessage(m) && parseMessageContent(m.content).text.toLowerCase().includes(needle);
+    const local = messages.filter(filterText);
+
+    const timer = setTimeout(() => {
+      const escaped = query.replace(/[%_,\\]/g, '\\$&');
+      void Promise.resolve(
+        supabase
+          .from('messages')
+          .select('*')
+          .or(
+            `and(sender_id.eq.${me},receiver_id.eq.${peerId}),and(sender_id.eq.${peerId},receiver_id.eq.${me})`,
+          )
+          .ilike('content', `%${escaped}%`)
+          .order('created_at', { ascending: false })
+          .limit(100),
+      )
+        .then(({ data }) => {
+          if (cancelled) return;
+          const remote = ((data ?? []) as Message[]).filter(filterText);
+          const merged = new Map<string, Message>();
+          for (const row of remote) merged.set(row.id, row);
+          for (const row of local) merged.set(row.id, row);
+          setSearchResults(Array.from(merged.values()).sort(compareMessagesDesc));
+          setSearchActiveIndex(0);
+        })
+        .catch(() => {
+          if (!cancelled) setSearchResults(local);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchLoading(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchOpen, searchQuery, me, peerId, messages]);
+
+  async function jumpToMessage(id: string) {
+    pendingScrollIdRef.current = id;
+    setSearchOpen(false);
+    if (messagesRef.current.some((m) => m.id === id)) {
+      scrollToOriginal(id);
+      return;
+    }
+    if (!me || !peerId) return;
+    let oldest = messagesRef.current[messagesRef.current.length - 1]?.created_at;
+    for (let page = 0; page < 10; page++) {
+      if (!oldest) break;
+      const { data, error } = await supabase
+        .from('messages')
+        .select('*')
+        .or(
+          `and(sender_id.eq.${me},receiver_id.eq.${peerId}),and(sender_id.eq.${peerId},receiver_id.eq.${me})`,
+        )
+        .order('created_at', { ascending: false })
+        .lt('created_at', oldest)
+        .limit(PAGE_SIZE);
+      if (error || !data || data.length === 0) break;
+      const rows = (data as Message[]).filter(isVisibleMessage);
+      setMessages((previous) => mergeMessages(previous, rows));
+      if (rows.some((row) => row.id === id)) {
+        setTimeout(() => scrollToOriginal(id), 150);
+        return;
+      }
+      oldest = rows[rows.length - 1]?.created_at ?? oldest;
+      if (rows.length < PAGE_SIZE) break;
+    }
+    showToast('This message is older than the loaded history.', 'info', 'Search');
+  }
+
   const canSend =
     (text.trim().length > 0 || attachment != null) && !sending && !blockedEitherWay;
+  const pinnedMessages = useMemo(() => {
+    const result: Message[] = [];
+    for (const id of [...pinnedIds].reverse()) {
+      const message = messageById.get(id);
+      if (message) result.push(message);
+    }
+    return result;
+  }, [pinnedIds, messageById]);
+  const starredMessages = useMemo(() => {
+    const result: Message[] = [];
+    for (const id of [...starredIds].reverse()) {
+      const message = messageById.get(id);
+      if (message) result.push(message);
+    }
+    return result;
+  }, [starredIds, messageById]);
+  const pinnedBannerMessage = pinnedMessages[0] ?? null;
+
   const options: ChatOptionItem[] = [
     { key: 'contact', label: 'View contact', icon: 'person-outline', onPress: () => { setOptionsOpen(false); setShowPeerPhoto(true); } },
+    {
+      key: 'pinned',
+      label: `Pinned messages${pinnedMessages.length > 0 ? ` (${pinnedMessages.length})` : ''}`,
+      icon: 'pin-outline',
+      onPress: () => { setOptionsOpen(false); setListSheet('pinned'); },
+    },
+    {
+      key: 'starred',
+      label: `Starred messages${starredMessages.length > 0 ? ` (${starredMessages.length})` : ''}`,
+      icon: 'star-outline',
+      onPress: () => { setOptionsOpen(false); setListSheet('starred'); },
+    },
     {
       key: 'block',
       label: blockedByMe ? `Unblock ${peerName}` : `Block ${peerName}`,
@@ -1172,6 +1516,12 @@ export default function ChatScreen() {
   const activeSelected = selectedMessage
     ? messages.find((item) => item.id === selectedMessage.id) ?? selectedMessage
     : null;
+  const activeInfoMessage = infoMessage
+    ? messages.find((item) => item.id === infoMessage.id) ?? infoMessage
+    : null;
+  const lightboxMessage = lightbox
+    ? messages.find((item) => item.id === lightbox.messageId) ?? null
+    : null;
   const reactionDetailMessage = reactionDetails
     ? messages.find((item) => item.id === reactionDetails.messageId) ?? null
     : null;
@@ -1189,122 +1539,224 @@ export default function ChatScreen() {
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
-      {/* Header */}
-      <View style={[styles.header, { paddingHorizontal: isCompact ? 8 : 12 }]}>
-        <Pressable
-          style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]}
-          onPress={() => {
-            if (router.canGoBack()) {
-              router.back();
-            } else {
-              router.replace('/(tabs)');
-            }
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Go back"
-          hitSlop={8}
-        >
-          <Ionicons name="chevron-back" size={24} color={colors.text} />
-        </Pressable>
+      {/* Header — two compact rows so name & last seen never get cut off */}
+      <View style={[styles.header, { paddingHorizontal: isCompact ? 6 : 10 }]}>
+        <View style={styles.headerRow}>
+          <Pressable
+            style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]}
+            onPress={() => {
+              if (router.canGoBack()) {
+                router.back();
+              } else {
+                router.replace('/(tabs)');
+              }
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Go back"
+            hitSlop={6}
+          >
+            <Ionicons name="chevron-back" size={20} color={colors.text} />
+          </Pressable>
 
-        <Avatar
-          name={peer ? peerName : '?'}
-          uri={peerAvatarUri}
-          size={40}
-          onPress={() => setShowPeerPhoto(true)}
-        />
+          <Avatar
+            name={peer ? peerName : '?'}
+            uri={peerAvatarUri}
+            size={34}
+            onPress={() => setShowPeerPhoto(true)}
+          />
 
-        <View style={styles.headerText}>
-          <Text style={styles.headerTitle} numberOfLines={1}>
+          <Text style={styles.headerTitle} numberOfLines={1} maxFontSizeMultiplier={1.1}>
             {peer ? peerName : 'Chat'}
           </Text>
-          <Text
-            style={[styles.headerSubtitle, (peerTyping || peerOnline) && styles.headerSubtitleOnline]}
-            numberOfLines={1}
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.headerButton,
+              styles.headerCallButton,
+              pressed && styles.pressed,
+              (!peer || deletingChat) && styles.disabled,
+            ]}
+            onPress={() => handleStartCall('voice')}
+            disabled={!peer || deletingChat || blockedEitherWay}
+            accessibilityRole="button"
+            accessibilityLabel={`Start voice call with ${peerName}`}
+            hitSlop={4}
           >
-            {peerTyping ? 'typing…' : peerOnline ? 'Online' : 'Offline'}
-          </Text>
+            <Ionicons name="call" size={16} color={colors.primaryText} />
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.headerButton,
+              styles.headerCallButton,
+              pressed && styles.pressed,
+              (!peer || deletingChat) && styles.disabled,
+            ]}
+            onPress={() => handleStartCall('video')}
+            disabled={!peer || deletingChat || blockedEitherWay}
+            accessibilityRole="button"
+            accessibilityLabel={`Start video call with ${peerName}`}
+            hitSlop={4}
+          >
+            <Ionicons name="videocam" size={17} color={colors.primaryText} />
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [styles.headerButton, pressed && styles.pressed]}
+            onPress={() => {
+              setSearchOpen(true);
+              setSearchQuery('');
+              setSearchResults([]);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`Search messages with ${peerName}`}
+            hitSlop={4}
+          >
+            <Ionicons name="search" size={17} color={colors.text} />
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.headerButton,
+              styles.headerMenuButton,
+              pressed && styles.pressed,
+            ]}
+            onPress={() => setOptionsOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel={`More options for ${peerName}`}
+            hitSlop={4}
+          >
+            <Ionicons name="ellipsis-vertical" size={19} color={colors.text} />
+          </Pressable>
         </View>
 
-        <Pressable
-          style={({ pressed }) => [
-            styles.headerButton,
-            styles.headerCallButton,
-            pressed && styles.pressed,
-            (!peer || deletingChat) && styles.disabled,
-          ]}
-          onPress={() => handleStartCall('voice')}
-          disabled={!peer || deletingChat || blockedEitherWay}
-          accessibilityRole="button"
-          accessibilityLabel={`Start voice call with ${peerName}`}
-          hitSlop={4}
+        <Text
+          style={[styles.headerSubtitle, (peerTyping || peerOnline) && styles.headerSubtitleOnline]}
+          numberOfLines={1}
+          maxFontSizeMultiplier={1.1}
         >
-          <Ionicons name="call" size={18} color={colors.primaryText} />
-        </Pressable>
-
-        <Pressable
-          style={({ pressed }) => [
-            styles.headerButton,
-            styles.headerCallButton,
-            pressed && styles.pressed,
-            (!peer || deletingChat) && styles.disabled,
-          ]}
-          onPress={() => handleStartCall('video')}
-          disabled={!peer || deletingChat || blockedEitherWay}
-          accessibilityRole="button"
-          accessibilityLabel={`Start video call with ${peerName}`}
-          hitSlop={4}
-        >
-          <Ionicons name="videocam" size={19} color={colors.primaryText} />
-        </Pressable>
-
-        <Pressable
-          style={({ pressed }) => [
-            styles.headerButton,
-            styles.headerMenuButton,
-            pressed && styles.pressed,
-          ]}
-          onPress={() => setOptionsOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel={`More options for ${peerName}`}
-          hitSlop={8}
-        >
-          <Ionicons name="ellipsis-vertical" size={21} color={colors.text} />
-        </Pressable>
+          {peerTyping
+            ? 'typing…'
+            : peerOnline
+              ? 'Online'
+              : formatLastSeen(peer?.last_seen_at, peer?.hide_last_seen === true)}
+        </Text>
       </View>
 
+      {searchOpen ? (
+        <ChatSearchBar
+          query={searchQuery}
+          onQueryChange={setSearchQuery}
+          resultCount={searchResults.length}
+          activeIndex={searchActiveIndex}
+          loading={searchLoading}
+          onPrev={() =>
+            setSearchActiveIndex((i) =>
+              searchResults.length === 0 ? 0 : (i - 1 + searchResults.length) % searchResults.length,
+            )
+          }
+          onNext={() =>
+            setSearchActiveIndex((i) =>
+              searchResults.length === 0 ? 0 : (i + 1) % searchResults.length,
+            )
+          }
+          onClose={() => {
+            setSearchOpen(false);
+            setSearchQuery('');
+            setSearchResults([]);
+          }}
+        />
+      ) : null}
+
       <KeyboardAvoidingView style={styles.flex} behavior={keyboardBehavior}>
+        {searchOpen && searchQuery.trim().length > 0 ? (
+          <ChatSearchResults
+            query={searchQuery}
+            results={searchResults}
+            loading={searchLoading}
+            activeIndex={searchActiveIndex}
+            myUserId={me}
+            peerName={peerName}
+            onSelect={(message) => void jumpToMessage(message.id)}
+          />
+        ) : (
         <View style={styles.listArea}>
+          {pinnedBannerMessage ? (
+            <View style={styles.pinnedBanner}>
+              <Ionicons name="pin" size={15} color={colors.warning} />
+              <Pressable
+                style={styles.pinnedBannerBody}
+                onPress={() => scrollToOriginal(pinnedBannerMessage.id)}
+                accessibilityRole="button"
+                accessibilityLabel="Jump to pinned message"
+              >
+                <Text style={styles.pinnedBannerTitle}>
+                  Pinned · {pinnedBannerMessage.sender_id === me ? 'You' : peerName}
+                </Text>
+                <Text style={styles.pinnedBannerPreview} numberOfLines={1}>
+                  {messagePreview(pinnedBannerMessage)}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => void togglePinMessage(pinnedBannerMessage)}
+                style={styles.pinnedBannerClose}
+                accessibilityRole="button"
+                accessibilityLabel="Unpin message"
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={16} color={colors.textMuted} />
+              </Pressable>
+            </View>
+          ) : null}
           <FlatList
             key={`${peerId}:${clearedAt ?? 'none'}`}
             ref={flatListRef}
             data={messages}
             inverted
             keyExtractor={(item) => item.id}
-            onScrollToIndexFailed={() => {}}
-            renderItem={({ item }) => {
+            onScrollToIndexFailed={handleScrollToIndexFailed}
+            renderItem={({ item, index }) => {
               const parsedReplyId = parseMessageContent(item.content).replyToMessageId;
               const repliedMessage = parsedReplyId
                 ? messageById.get(parsedReplyId) ?? null
                 : null;
+              const olderMessage = messages[index + 1];
+              const showDateChip =
+                !olderMessage || dayKey(olderMessage.created_at) !== dayKey(item.created_at);
               return (
-                <MessageBubble
-                  message={item}
-                  isOwn={item.sender_id === me}
-                  currentUserId={me}
-                  mediaSize={mediaSize}
-                  repliedMessage={repliedMessage}
-                  replyAuthorName={repliedMessage?.sender_id === me ? 'You' : peerName}
-                  highlighted={highlightId === item.id}
-                  showBlueTicks={myBlueTicks}
-                  onReply={startReply}
-                  onLongPress={openMessageMenu}
-                  onReactionPress={(message, emoji) =>
-                    setReactionDetails({ messageId: message.id, emoji })
-                  }
-                  onQuotePress={scrollToOriginal}
-                  onOpenImage={(uri) => setLightboxUri(uri)}
-                />
+                <View>
+                  {showDateChip ? (
+                    <View style={styles.dateChipWrap} pointerEvents="none">
+                      <Text style={styles.dateChip} maxFontSizeMultiplier={1}>
+                        {formatDateSeparator(item.created_at)}
+                      </Text>
+                    </View>
+                  ) : null}
+                  <MessageBubble
+                    message={item}
+                    isOwn={item.sender_id === me}
+                    currentUserId={me}
+                    mediaSize={mediaSize}
+                    repliedMessage={repliedMessage}
+                    replyAuthorName={repliedMessage?.sender_id === me ? 'You' : peerName}
+                    highlighted={highlightId === item.id}
+                    showBlueTicks={myBlueTicks}
+                    isPinned={pinnedIds.includes(item.id)}
+                    isStarred={starredIds.includes(item.id)}
+                    shortDate={formatShortDate(item.created_at)}
+                    translatedText={autoTranslate ? translations[`${item.id}:${translateLanguage}`] ?? null : null}
+                    translatedLanguage={autoTranslate ? languageName(translateLanguage) : null}
+                    onTap={openInfoMenu}
+                    onMorePress={openInfoMenu}
+                    onReply={startReply}
+                    onLongPress={openMessageMenu}
+                    onReactionPress={(message, emoji) =>
+                      setReactionDetails({ messageId: message.id, emoji })
+                    }
+                    onQuotePress={scrollToOriginal}
+                    onOpenImage={(uri) => setLightbox({ uri, messageId: item.id })}
+                  />
+                </View>
               );
             }}
             contentContainerStyle={[
@@ -1360,6 +1812,7 @@ export default function ChatScreen() {
             </View>
           ) : null}
         </View>
+        )}
 
         {/* Pending attachment preview */}
         {attachment ? (
@@ -1563,7 +2016,7 @@ export default function ChatScreen() {
         statusBarTranslucent
         onRequestClose={closeMessageMenu}
       >
-        <View style={styles.menuOverlay}>
+        <View style={[styles.menuOverlay, { paddingBottom: insets.bottom + 14 }]}>
           <Pressable
             style={StyleSheet.absoluteFill}
             onPress={closeMessageMenu}
@@ -1625,7 +2078,11 @@ export default function ChatScreen() {
             !activeSelected.localState ? (
               <Pressable
                 style={styles.actionItem}
-                onPress={() => void deleteForEveryone(activeSelected)}
+                onPress={() => {
+                  const target = activeSelected;
+                  closeMessageMenu();
+                  void deleteForEveryone(target);
+                }}
               >
                 <Ionicons name="trash-outline" size={20} color={colors.danger} />
                 <Text style={[styles.actionText, styles.actionDanger]}>Delete for Everyone</Text>
@@ -1655,33 +2112,19 @@ export default function ChatScreen() {
         onClose={() => setReactionDetails(null)}
       />
 
-      {/* Full-screen image viewer */}
-      <Modal
-        visible={lightboxUri != null}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setLightboxUri(null)}
-      >
-        <View style={styles.lightbox}>
-          {lightboxUri ? (
-            <Image source={{ uri: lightboxUri }} style={styles.lightboxImage} contentFit="contain" />
-          ) : null}
-          <Pressable
-            style={({ pressed }) => [
-              styles.lightboxClose,
-              { top: insets.top + 12 },
-              pressed && styles.pressed,
-            ]}
-            onPress={() => setLightboxUri(null)}
-            accessibilityRole="button"
-            accessibilityLabel="Close image"
-            hitSlop={8}
-          >
-            <Ionicons name="close" size={26} color="#FFFFFF" />
-          </Pressable>
-        </View>
-      </Modal>
+      {/* Full-screen zoomable photo viewer */}
+      <ImageLightbox
+        visible={lightbox != null}
+        uri={lightbox?.uri ?? null}
+        senderName={lightboxMessage ? (lightboxMessage.sender_id === me ? 'You' : peerName) : undefined}
+        dateLabel={lightboxMessage ? formatMessageInfoTime(lightboxMessage.created_at) : undefined}
+        onClose={() => setLightbox(null)}
+        onOpenInfo={() => {
+          const target = lightboxMessage;
+          setLightbox(null);
+          if (target) setInfoMessage(target);
+        }}
+      />
 
       {/* Profile photo viewer */}
       <ProfilePhotoModal
@@ -1689,6 +2132,79 @@ export default function ChatScreen() {
         profile={peer}
         avatarUri={peerAvatarUri}
         onClose={() => setShowPeerPhoto(false)}
+      />
+
+      {/* Tap-a-message info + actions popup */}
+      <MessageInfoSheet
+        visible={activeInfoMessage != null}
+        message={activeInfoMessage}
+        isOwn={activeInfoMessage?.sender_id === me}
+        senderName={activeInfoMessage?.sender_id === me ? 'You' : peerName}
+        isPinned={activeInfoMessage ? pinnedIds.includes(activeInfoMessage.id) : false}
+        isStarred={activeInfoMessage ? starredIds.includes(activeInfoMessage.id) : false}
+        canEdit={activeInfoMessage ? canEditMessage(activeInfoMessage, me) : false}
+        showBlueTicks={myBlueTicks}
+        onClose={() => setInfoMessage(null)}
+        onTogglePin={(message) => { setInfoMessage(null); void togglePinMessage(message); }}
+        onToggleStar={(message) => { setInfoMessage(null); void toggleStarMessage(message); }}
+        onCopy={(message) => { setInfoMessage(null); void copyMessage(message); }}
+        onTranslate={openTranslateForMessage}
+        onReply={startReply}
+        onEdit={startEdit}
+        onDeleteForMe={(message) => { setInfoMessage(null); void deleteForMe(message); }}
+        onDeleteForEveryone={(message) => { setInfoMessage(null); void deleteForEveryone(message); }}
+        onViewImage={(message) => {
+          setInfoMessage(null);
+          if (message.media_url) {
+            setLightbox({
+              uri: getExistingCachedMediaUri(message.media_url) ?? message.media_url,
+              messageId: message.id,
+            });
+          }
+        }}
+        onReact={(message, emoji) => { setInfoMessage(null); handleToggleReaction(message, emoji); }}
+      />
+
+      {/* Translate any message into any language */}
+      <TranslateModal
+        visible={translateTarget != null}
+        text={
+          translateTarget
+            ? parseMessageContent(translateTarget.content).text.trim() ||
+              (translateTarget.media_type === 'video'
+                ? '🎬 Video'
+                : translateTarget.media_type === 'image'
+                  ? '🖼️ Photo'
+                  : '')
+            : ''
+        }
+        initialTargetLanguage={translateLanguage}
+        autoTranslate={autoTranslate}
+        onTargetLanguageChange={(code) => void updateTranslateLanguage(code)}
+        onAutoTranslateChange={(enabled) => void updateAutoTranslate(enabled)}
+        onClose={() => setTranslateTarget(null)}
+      />
+
+      {/* Pinned / starred message lists */}
+      <MessageListSheet
+        visible={listSheet === 'pinned'}
+        title="Pinned messages"
+        icon="pin-outline"
+        messages={pinnedMessages}
+        myUserId={me}
+        peer={peer}
+        onSelect={(id) => { setListSheet(null); scrollToOriginal(id); }}
+        onClose={() => setListSheet(null)}
+      />
+      <MessageListSheet
+        visible={listSheet === 'starred'}
+        title="Starred messages"
+        icon="star-outline"
+        messages={starredMessages}
+        myUserId={me}
+        peer={peer}
+        onSelect={(id) => { setListSheet(null); scrollToOriginal(id); }}
+        onClose={() => setListSheet(null)}
       />
 
       {/* Header three-dot menu */}
@@ -1720,18 +2236,21 @@ const styles = createThemedStyles(() => ({
     opacity: 0.4,
   },
   header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
     backgroundColor: colors.surface,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
+    gap: 3,
+  },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   headerButton: {
-    width: 38,
-    height: 38,
+    width: 30,
+    height: 30,
     borderRadius: radius.pill,
     backgroundColor: colors.surfaceRaised,
     alignItems: 'center',
@@ -1747,18 +2266,18 @@ const styles = createThemedStyles(() => ({
     borderWidth: 1,
     borderColor: colors.border,
   },
-  headerText: {
-    flex: 1,
-  },
   headerTitle: {
-    fontSize: 16,
+    flex: 1,
+    fontSize: 14.5,
     fontWeight: '700',
     color: colors.text,
+    maxFontSizeMultiplier: 1.1,
   },
   headerSubtitle: {
-    fontSize: 12,
+    fontSize: 11.5,
     color: colors.textMuted,
-    marginTop: 1,
+    paddingLeft: 4,
+    maxFontSizeMultiplier: 1.1,
   },
   headerSubtitleOnline: {
     color: colors.success,
@@ -1767,10 +2286,47 @@ const styles = createThemedStyles(() => ({
   listArea: {
     flex: 1,
   },
+  pinnedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    backgroundColor: colors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  pinnedBannerBody: { flex: 1, gap: 1 },
+  pinnedBannerTitle: { fontSize: 11, fontWeight: '800', color: colors.warning },
+  pinnedBannerPreview: { fontSize: 13, color: colors.text },
+  pinnedBannerClose: {
+    width: 28,
+    height: 28,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   messagesContent: {
     paddingHorizontal: 12,
-    paddingVertical: 14,
-    gap: 8,
+    paddingVertical: 12,
+    gap: 5,
+  },
+  dateChipWrap: {
+    alignItems: 'center',
+    marginBottom: 6,
+    marginTop: 4,
+  },
+  dateChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: colors.textMuted,
+    letterSpacing: 0.4,
+    maxFontSizeMultiplier: 1,
   },
   olderLoader: {
     paddingVertical: 12,
@@ -2019,26 +2575,6 @@ const styles = createThemedStyles(() => ({
   },
   sendButtonDisabled: {
     backgroundColor: colors.surfaceRaised,
-  },
-  lightbox: {
-    flex: 1,
-    backgroundColor: colors.overlay,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  lightboxImage: {
-    width: '100%',
-    height: '100%',
-  },
-  lightboxClose: {
-    position: 'absolute',
-    right: 16,
-    width: 42,
-    height: 42,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(255,255,255,0.16)',
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   menuOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end', padding: 14 },
   reactionBarWrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center', zIndex: 3 },

@@ -22,6 +22,10 @@ export interface Profile {
   notifications_enabled?: boolean;
   /** Whether read receipts (blue ticks) are shared with / shown to this user. */
   blue_ticks?: boolean;
+  /** Last time this user was active (redacted by profile_directory when hidden). */
+  last_seen_at?: string | null;
+  /** When true, other users cannot see this user's last seen timestamp. */
+  hide_last_seen?: boolean;
   created_at: string;
   updated_at: string;
 }

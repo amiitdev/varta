@@ -14,6 +14,7 @@ import {
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useModalSafeArea } from '../../lib/useModalSafeArea';
 import * as ImagePicker from 'expo-image-picker';
 import Constants from 'expo-constants';
 
@@ -60,6 +61,7 @@ type ProfilePatch = Partial<
     | 'hide_email'
     | 'notifications_enabled'
     | 'blue_ticks'
+    | 'hide_last_seen'
   >
 >;
 
@@ -69,6 +71,7 @@ export default function SettingsScreen() {
   const router = useRouter();
   const { width, horizontalPadding, contentMaxWidth, keyboardBehavior } = useResponsiveLayout();
   const { themeId, themes, setTheme } = useTheme();
+  const safeArea = useModalSafeArea();
 
   const [userId, setUserId] = useState<string | null>(null);
   const [email, setEmail] = useState('');
@@ -466,6 +469,16 @@ export default function SettingsScreen() {
     );
   }
 
+  function toggleHideLastSeen() {
+    const next = !(profile?.hide_last_seen ?? false);
+    void updatePrivacy(
+      { hide_last_seen: next },
+      next
+        ? 'Your last seen is hidden from other users.'
+        : 'Other users can see when you were last active.',
+    );
+  }
+
   async function openExceptionsModal() {
     setExceptionsVisible(true);
     setExceptionSearch('');
@@ -656,6 +669,7 @@ export default function SettingsScreen() {
   const avatarVisible = (profile?.avatar_visibility ?? 'everyone') === 'everyone';
   const hideEmail = profile?.hide_email ?? true;
   const blueTicks = profile?.blue_ticks ?? true;
+  const hideLastSeen = profile?.hide_last_seen ?? false;
   const notificationsEnabled = profile?.notifications_enabled ?? true;
   const exceptionsCount = profile?.avatar_exceptions?.length ?? 0;
 
@@ -679,8 +693,8 @@ export default function SettingsScreen() {
         >
           <View style={[styles.content, { maxWidth: contentMaxWidth }]}>
             <View style={styles.header}>
-              <Text style={styles.title}>Settings</Text>
-              <Text style={styles.subtitle}>Profile, themes, privacy & account</Text>
+              <Text style={styles.title} maxFontSizeMultiplier={1.1}>Settings</Text>
+              <Text style={styles.subtitle} maxFontSizeMultiplier={1.1}>Profile, themes, privacy & account</Text>
             </View>
 
             {loading && !profile ? (
@@ -1140,6 +1154,30 @@ export default function SettingsScreen() {
 
                   <View style={styles.divider} />
 
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingIcon}>
+                      <Ionicons name="time-outline" size={20} color={colors.primaryText} />
+                    </View>
+                    <View style={styles.settingText}>
+                      <Text style={styles.settingTitle}>Hide last seen</Text>
+                      <Text style={styles.settingDescription}>
+                        {hideLastSeen
+                          ? 'Hidden — other users cannot see when you were last active.'
+                          : 'Visible — other users see your last seen time in chat.'}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={hideLastSeen}
+                      onValueChange={toggleHideLastSeen}
+                      disabled={privacyBusy}
+                      trackColor={{ false: colors.surfaceRaised, true: colors.primary }}
+                      thumbColor={hideLastSeen ? colors.textOnPrimary : colors.textMuted}
+                      accessibilityLabel="Toggle hide last seen"
+                    />
+                  </View>
+
+                  <View style={styles.divider} />
+
                   <Pressable
                     style={({ pressed }) => [styles.settingRowButton, pressed && styles.pressed]}
                     onPress={() => void openBlockedModal()}
@@ -1301,7 +1339,7 @@ export default function SettingsScreen() {
             accessibilityRole="button"
             accessibilityLabel="Close exceptions"
           />
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: safeArea.bottom + 20 }]}>
             <View style={styles.modalHandle} />
             <View style={styles.modalHeader}>
               <View style={styles.modalHeaderText}>
@@ -1435,7 +1473,7 @@ export default function SettingsScreen() {
             accessibilityRole="button"
             accessibilityLabel="Close blocked contacts"
           />
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: safeArea.bottom + 20 }]}>
             <View style={styles.modalHandle} />
             <View style={styles.modalHeader}>
               <View style={styles.modalHeaderText}>
@@ -1527,7 +1565,7 @@ const styles = createThemedStyles(() => ({
     marginBottom: 18,
   },
   title: {
-    fontSize: 28,
+    fontSize: 24,
     fontWeight: '800',
     color: colors.text,
     letterSpacing: -0.5,

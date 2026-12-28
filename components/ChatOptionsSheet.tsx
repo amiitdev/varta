@@ -1,6 +1,7 @@
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, createThemedStyles, radius } from '../lib/theme';
+import { useModalSafeArea } from '../lib/useModalSafeArea';
 
 export interface ChatOptionItem {
   key: string;
@@ -18,6 +19,7 @@ interface ChatOptionsSheetProps {
 
 /** WhatsApp-style bottom action sheet for per-chat actions (Block, Clear, …). */
 export function ChatOptionsSheet({ visible, options, onClose }: ChatOptionsSheetProps) {
+  const safeArea = useModalSafeArea();
   return (
     <Modal
       visible={visible}
@@ -26,7 +28,7 @@ export function ChatOptionsSheet({ visible, options, onClose }: ChatOptionsSheet
       statusBarTranslucent
       onRequestClose={onClose}
     >
-      <View style={styles.overlay}>
+      <View style={[styles.overlay, { paddingBottom: safeArea.bottom + 14 }]}>
         <Pressable
           style={StyleSheet.absoluteFill}
           onPress={onClose}
@@ -73,7 +75,8 @@ const styles = createThemedStyles(() => ({
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.6)',
     justifyContent: 'flex-end',
-    padding: 14,
+    paddingHorizontal: 14,
+    paddingTop: 14,
   },
   sheet: {
     backgroundColor: colors.surface,

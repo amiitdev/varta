@@ -6,9 +6,23 @@ export interface ChatPrefs {
   clears: Record<string, string>;
   /** Individual message ids hidden for me only. */
   hiddenMessageIds: string[];
+  /** Message ids pinned for me only (shown in a banner at the top of the chat). */
+  pinnedMessageIds: string[];
+  /** Message ids starred for me only. */
+  starredMessageIds: string[];
+  /** Automatically translate incoming text messages into translateLanguage. */
+  autoTranslate: boolean;
+  /** Target language code for translation (e.g. 'en', 'hi'). */
+  translateLanguage: string | null;
 }
 
 type UserLike = { user_metadata?: Record<string, unknown> } | null | undefined;
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((id): id is string => typeof id === 'string').slice(-500)
+    : [];
+}
 
 export function readChatPrefs(user: UserLike): ChatPrefs {
   const meta = user?.user_metadata ?? {};
@@ -19,11 +33,14 @@ export function readChatPrefs(user: UserLike): ChatPrefs {
       if (typeof value === 'string') clears[key] = value;
     }
   }
-  const rawHidden = meta.hidden_messages;
-  const hiddenMessageIds = Array.isArray(rawHidden)
-    ? rawHidden.filter((id): id is string => typeof id === 'string')
-    : [];
-  return { clears, hiddenMessageIds };
+  return {
+    clears,
+    hiddenMessageIds: stringArray(meta.hidden_messages),
+    pinnedMessageIds: stringArray(meta.pinned_messages),
+    starredMessageIds: stringArray(meta.starred_messages),
+    autoTranslate: meta.auto_translate === true,
+    translateLanguage: typeof meta.translate_language === 'string' ? meta.translate_language : null,
+  };
 }
 
 export function isMessageHiddenForMe(
@@ -45,6 +62,10 @@ export async function saveChatPrefs(prefs: ChatPrefs): Promise<void> {
     data: {
       chat_clears: prefs.clears,
       hidden_messages: prefs.hiddenMessageIds,
+      pinned_messages: prefs.pinnedMessageIds,
+      starred_messages: prefs.starredMessageIds,
+      auto_translate: prefs.autoTranslate,
+      translate_language: prefs.translateLanguage,
     },
   });
   if (error) throw error;

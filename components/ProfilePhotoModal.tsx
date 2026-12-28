@@ -1,9 +1,10 @@
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
-import { profileDisplayName } from '../lib/format';
+import { formatLastSeen, profileDisplayName } from '../lib/format';
 import { colors, createThemedStyles, radius } from '../lib/theme';
 import type { Profile } from '../lib/types';
+import { useModalSafeArea } from '../lib/useModalSafeArea';
 import { Avatar } from './Avatar';
 
 interface ProfilePhotoModalProps {
@@ -23,6 +24,7 @@ export function ProfilePhotoModal({
 }: ProfilePhotoModalProps) {
   const name = profile ? profileDisplayName(profile) : 'Profile';
   const uri = avatarUri !== undefined ? avatarUri : (profile?.avatar_url ?? null);
+  const safeArea = useModalSafeArea();
 
   return (
     <Modal
@@ -40,7 +42,11 @@ export function ProfilePhotoModal({
           accessibilityLabel="Close profile photo"
         />
         <Pressable
-          style={({ pressed }) => [styles.closeButton, pressed && styles.pressed]}
+          style={({ pressed }) => [
+            styles.closeButton,
+            { top: safeArea.top + 12 },
+            pressed && styles.pressed,
+          ]}
           onPress={onClose}
           accessibilityRole="button"
           accessibilityLabel="Close profile photo"
@@ -55,7 +61,11 @@ export function ProfilePhotoModal({
             {name}
           </Text>
           <Text style={styles.hint}>
-            {uri ? 'Profile photo' : 'No profile photo available'}
+            {profile?.last_seen_at || profile?.hide_last_seen
+              ? formatLastSeen(profile?.last_seen_at, profile?.hide_last_seen === true)
+              : uri
+                ? 'Profile photo'
+                : 'No profile photo available'}
           </Text>
         </View>
       </View>
@@ -73,7 +83,6 @@ const styles = createThemedStyles(() => ({
   backdropDismiss: StyleSheet.absoluteFill,
   closeButton: {
     position: 'absolute',
-    top: 44,
     right: 16,
     width: 40,
     height: 40,

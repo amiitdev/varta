@@ -39,6 +39,7 @@ import { triggerLightHaptic } from './haptics';
 import { isCallingAvailable } from './livekitAudio';
 import { supabase } from './supabase';
 import { colors, radius, createThemedStyles } from './theme';
+import { useModalSafeArea } from './useModalSafeArea';
 import type { Profile } from './types';
 import { useTheme } from './ThemeContext';
 
@@ -285,6 +286,7 @@ interface IncomingCallModalProps {
 function IncomingCallModal({ call, caller, busy, onAccept, onDecline }: IncomingCallModalProps) {
   const pulse = useRef(new Animated.Value(0)).current;
   const [showPhoto, setShowPhoto] = useState(false);
+  const safeArea = useModalSafeArea();
   const callId = call?.id ?? null;
   const name = profileDisplayName(caller);
   const isVideo = call?.kind === 'video';
@@ -343,7 +345,7 @@ function IncomingCallModal({ call, caller, busy, onAccept, onDecline }: Incoming
       statusBarTranslucent
       onRequestClose={onDecline}
     >
-      <View style={styles.overlay}>
+      <View style={[styles.overlay, { paddingTop: safeArea.top + 24, paddingBottom: safeArea.bottom + 46 }]}>
         <View pointerEvents="none" style={styles.glowTop} />
         <View pointerEvents="none" style={styles.glowBottom} />
 

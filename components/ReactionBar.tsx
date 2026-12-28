@@ -4,6 +4,7 @@ import type { StyleProp, ViewStyle } from 'react-native';
 import { QUICK_REACTIONS } from '../lib/chatService';
 import { triggerLightHaptic } from '../lib/haptics';
 import { colors, radius, createThemedStyles } from '../lib/theme';
+import { useModalSafeArea } from '../lib/useModalSafeArea';
 import { useTheme } from '../lib/ThemeContext';
 import type { ReactionMap } from '../lib/types';
 
@@ -111,13 +112,14 @@ export function ReactionDetailsModal({
   onClose,
 }: ReactionDetailsModalProps) {
   useTheme();
+  const safeArea = useModalSafeArea();
   const entries = Object.entries(reactions ?? {}).filter(
     ([emoji, users]) => emoji.length > 0 && Array.isArray(users) && users.length > 0,
   );
 
   return (
     <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <View style={styles.modalOverlay}>
+      <View style={[styles.modalOverlay, { paddingTop: safeArea.top + 28, paddingBottom: safeArea.bottom + 28 }]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Close reactions" />
         <View style={styles.modalCard}>
           <Text style={styles.modalTitle}>Reactions</Text>

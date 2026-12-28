@@ -40,6 +40,19 @@ export interface MessageBubbleProps {
   highlighted: boolean;
   /** Hide blue read ticks when the current user turned blue ticks off. */
   showBlueTicks?: boolean;
+  /** Message is pinned for the current user. */
+  isPinned?: boolean;
+  /** Message is starred for the current user. */
+  isStarred?: boolean;
+  /** Auto-translated text shown below the original message. */
+  translatedText?: string | null;
+  /** Target language label shown next to the translated text. */
+  translatedLanguage?: string | null;
+  /** Short date (e.g. "28 Dec") shown next to the time for older messages. */
+  shortDate?: string | null;
+  onTap: (message: UIMessage, anchor?: MessageAnchor) => void;
+  /** Opens the message info / actions sheet from the three-dot button. */
+  onMorePress?: (message: UIMessage, anchor?: MessageAnchor) => void;
   onReply: (message: UIMessage) => void;
   onLongPress: (message: UIMessage, anchor?: MessageAnchor) => void;
   onReactionPress: (message: UIMessage, emoji: string) => void;
@@ -134,6 +147,13 @@ export function MessageBubble({
   replyAuthorName,
   highlighted,
   showBlueTicks = true,
+  isPinned = false,
+  isStarred = false,
+  translatedText = null,
+  translatedLanguage = null,
+  shortDate = null,
+  onTap,
+  onMorePress,
   onReply,
   onLongPress,
   onReactionPress,
@@ -200,48 +220,35 @@ export function MessageBubble({
     });
   }
 
-  return (
-    <View style={styles.bubbleSwipeWrap}>
-      {canSwipeReply ? (
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.swipeReplyIcon,
-            isOwn ? styles.swipeReplyIconOwn : null,
-            {
-              opacity: swipeX.interpolate({ inputRange: [0, 50], outputRange: [0, 1], extrapolate: 'clamp' }),
-              transform: [{ scale: swipeX.interpolate({ inputRange: [0, 60], outputRange: [0.7, 1], extrapolate: 'clamp' }) }],
-            },
-          ]}
-        >
-          <Ionicons name="arrow-redo" size={22} color={colors.primaryText} />
-        </Animated.View>
-      ) : null}
-      <Animated.View
-        {...panResponder.panHandlers}
-        style={[
-          styles.bubbleRow,
-          isOwn ? styles.bubbleRowOwn : styles.bubbleRowPeer,
-          { transform: [{ translateX: swipeX }] },
-        ]}
-      >
-        <View style={styles.bubbleWrap}>
-          <Pressable
-            ref={bubbleRef}
-            onLongPress={handleLongPress}
-            delayLongPress={320}
-            style={[
-              styles.bubble,
-              isOwn ? styles.bubbleOwn : styles.bubblePeer,
-              hasMedia && styles.bubbleWithMedia,
-              highlighted && styles.bubbleHighlighted,
-            ]}
-            accessibilityRole="button"
-            accessibilityHint="Long press for reactions, reply, edit and delete actions"
-          >
+  function handleTap() {
+    bubbleRef.current?.measureInWindow((x, y, width) => {
+      const anchor = Number.isFinite(y) ? { x: x + width / 2, y } : undefined;
+      onTap(message, anchor);
+    });
+  }
+
+  function handleMorePress(event: GestureResponderEvent) {
+    event.stopPropagation();
+    const { pageX, pageY } = event.nativeEvent;
+    const anchor =
+      Number.isFinite(pageX) && Number.isFinite(pageY) ? { x: pageX, y: pageY } : undefined;
+    (onMorePress ?? onTap)(message, anchor);
+  }
+
+  const isVideo = hasMedia && message.media_type === 'video';
+  const bubbleStyle = [
+    styles.bubble,
+    isOwn ? styles.bubbleOwn : styles.bubblePeer,
+    hasMedia && styles.bubbleWithMedia,
+    highlighted && styles.bubbleHighlighted,
+  ];
+
+  const bubbleContent = (
+    <>
             {hasReply ? (
               <Pressable
-                onPress={() => {
+                onPress={(event) => {
+                  event.stopPropagation();
                   if (parsed.replyToMessageId) onQuotePress(parsed.replyToMessageId);
                 }}
                 style={[
@@ -274,44 +281,127 @@ export function MessageBubble({
             ) : null}
 
             {hasMedia && message.media_url && message.media_type === 'image' ? (
-              <CachedImageBubble url={message.media_url} size={mediaSize} onOpen={onOpenImage} />
+              <CachedImageBubble
+                url={message.media_url}
+                size={mediaSize}
+                onOpenImage={onOpenImage}
+              />
             ) : null}
 
             {hasMedia && message.media_url && message.media_type === 'video' ? (
               <VideoBubble url={message.media_url} size={mediaSize} />
             ) : null}
 
-            {caption.length > 0 ? (
-              <LinkifiedText
-                text={parsed.text}
-                style={[
-                  styles.bubbleText,
-                  isOwn && styles.bubbleTextOwn,
-                  hasMedia && styles.bubbleCaption,
-                ]}
-                linkStyle={styles.linkText}
-              />
-            ) : null}
-
-            <View style={[styles.bubbleMeta, hasMedia && styles.bubbleMetaWithMedia]}>
-              {isEdited ? (
-                <Text style={[styles.editedLabel, isOwn && styles.bubbleTimeOwn]}>Edited</Text>
-              ) : null}
-              <Text style={[styles.bubbleTime, isOwn && styles.bubbleTimeOwn]}>
-                {formatMessageTime(message.created_at)}
-              </Text>
-              {isOwn && !isSending ? (
-                <MessageTicks status={message.status} showBlueTicks={showBlueTicks} />
-              ) : null}
-              {isSending ? (
-                <ActivityIndicator
-                  size="small"
-                  color={isOwn ? 'rgba(255,255,255,0.9)' : colors.primaryText}
-                  style={styles.sendingSpinner}
+            <Pressable
+              onPress={(event) => {
+                event.stopPropagation();
+                handleTap();
+              }}
+              onLongPress={handleLongPress}
+              delayLongPress={320}
+              style={styles.tapDetails}
+              accessibilityRole="button"
+              accessibilityLabel="Message info and actions"
+            >
+              {caption.length > 0 ? (
+                <LinkifiedText
+                  text={parsed.text}
+                  style={[
+                    styles.bubbleText,
+                    isOwn && styles.bubbleTextOwn,
+                    hasMedia && styles.bubbleCaption,
+                  ]}
+                  linkStyle={styles.linkText}
                 />
               ) : null}
-            </View>
-          </Pressable>
+
+              {translatedText && !isDeleted ? (
+                <View style={[styles.translatedBlock, hasMedia && styles.translatedBlockWithMedia]}>
+                  <View style={styles.translatedHeader}>
+                    <Ionicons name="language-outline" size={12} color={colors.primaryText} />
+                    <Text style={styles.translatedLabel}>
+                      {`Translated${translatedLanguage ? ` · ${translatedLanguage}` : ''}`}
+                    </Text>
+                  </View>
+                  <Text style={[styles.translatedText, isOwn && styles.bubbleTextOwn]}>
+                    {translatedText}
+                  </Text>
+                </View>
+              ) : null}
+
+              <View style={[styles.bubbleMeta, hasMedia && styles.bubbleMetaWithMedia]}>
+                {isPinned ? (
+                  <Ionicons name="pin" size={12} color={colors.warning} accessibilityLabel="Pinned" />
+                ) : null}
+                {isStarred ? (
+                  <Ionicons name="star" size={12} color={colors.warning} accessibilityLabel="Starred" />
+                ) : null}
+                {isEdited ? (
+                  <Text style={[styles.editedLabel, isOwn && styles.bubbleTimeOwn]}>Edited</Text>
+                ) : null}
+                <Text
+                  style={[styles.bubbleTime, isOwn && styles.bubbleTimeOwn]}
+                  maxFontSizeMultiplier={1.1}
+                >
+                  {shortDate ? `${shortDate} · ` : ''}
+                  {formatMessageTime(message.created_at)}
+                </Text>
+                {isOwn && !isSending ? (
+                  <MessageTicks status={message.status} showBlueTicks={showBlueTicks} />
+                ) : null}
+                {isSending ? (
+                  <ActivityIndicator
+                    size="small"
+                    color={isOwn ? 'rgba(255,255,255,0.9)' : colors.primaryText}
+                    style={styles.sendingSpinner}
+                  />
+                ) : null}
+              </View>
+            </Pressable>
+    </>
+  );
+
+  return (
+    <View style={styles.bubbleSwipeWrap}>
+      {canSwipeReply ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.swipeReplyIcon,
+            isOwn ? styles.swipeReplyIconOwn : null,
+            {
+              opacity: swipeX.interpolate({ inputRange: [0, 50], outputRange: [0, 1], extrapolate: 'clamp' }),
+              transform: [{ scale: swipeX.interpolate({ inputRange: [0, 60], outputRange: [0.7, 1], extrapolate: 'clamp' }) }],
+            },
+          ]}
+        >
+          <Ionicons name="arrow-redo" size={22} color={colors.primaryText} />
+        </Animated.View>
+      ) : null}
+      <Animated.View
+        {...panResponder.panHandlers}
+        style={[
+          styles.bubbleRow,
+          isOwn ? styles.bubbleRowOwn : styles.bubbleRowPeer,
+          { transform: [{ translateX: swipeX }] },
+        ]}
+      >
+        <View style={styles.bubbleWrap}>
+          {isVideo ? (
+            <View ref={bubbleRef} style={bubbleStyle}>{bubbleContent}</View>
+          ) : (
+            <Pressable
+              ref={bubbleRef}
+              onPress={handleTap}
+              onLongPress={handleLongPress}
+              delayLongPress={320}
+              style={bubbleStyle}
+              accessibilityRole="button"
+              accessibilityHint="Tap for message info, pin, star, copy and translate; long press for quick reactions"
+            >
+              {bubbleContent}
+            </Pressable>
+          )}
 
           {hasReactions ? (
             <View style={[styles.reactionRow, isOwn ? styles.reactionRowOwn : styles.reactionRowPeer]}>
@@ -322,6 +412,16 @@ export function MessageBubble({
               />
             </View>
           ) : null}
+
+          <Pressable
+            onPress={handleMorePress}
+            style={({ pressed }) => [styles.moreButton, pressed && styles.moreButtonPressed]}
+            accessibilityRole="button"
+            accessibilityLabel="Message info and more options"
+            hitSlop={6}
+          >
+            <Ionicons name="ellipsis-vertical" size={15} color="#FFFFFF" />
+          </Pressable>
         </View>
       </Animated.View>
     </View>
@@ -331,11 +431,11 @@ export function MessageBubble({
 function CachedImageBubble({
   url,
   size,
-  onOpen,
+  onOpenImage,
 }: {
   url: string;
   size: MediaSize;
-  onOpen: (localUri: string) => void;
+  onOpenImage: (localUri: string) => void;
 }) {
   const local = isLocalUri(url);
   const [cachedUri, setCachedUri] = useState<string | null>(() =>
@@ -389,14 +489,24 @@ function CachedImageBubble({
   }
 
   return (
-    <Pressable
-      onPress={() => onOpen(cachedUri)}
-      style={({ pressed }) => [styles.imageBubble, size, pressed && styles.imagePressed]}
-      accessibilityRole="imagebutton"
-      accessibilityLabel="Open photo full screen"
-    >
-      <Image source={{ uri: cachedUri }} style={styles.imageBubbleImage} contentFit="cover" transition={150} />
-    </Pressable>
+    <View style={[styles.imageBubble, size]}>
+      <Pressable
+        onPress={(event) => {
+          event.stopPropagation();
+          onOpenImage(cachedUri);
+        }}
+        style={styles.imageTapTarget}
+        accessibilityRole="imagebutton"
+        accessibilityLabel="Open photo full screen with zoom"
+      >
+        <Image
+          source={{ uri: cachedUri }}
+          style={styles.imageBubbleImage}
+          contentFit="cover"
+          transition={150}
+        />
+      </Pressable>
+    </View>
   );
 }
 
@@ -407,7 +517,9 @@ function VideoBubble({ url, size }: { url: string; size: MediaSize }) {
     [url, local],
   );
   const [cached, setCached] = useState(() => local || getExistingCachedMediaUri(url) != null);
+  const [playing, setPlaying] = useState(false);
   const cachingRef = useRef(false);
+  const viewRef = useRef<VideoView>(null);
 
   const player = useVideoPlayer(initialSource, (videoPlayer) => {
     videoPlayer.loop = false;
@@ -431,15 +543,21 @@ function VideoBubble({ url, size }: { url: string; size: MediaSize }) {
   // Stream from the remote URL immediately; cache it once playback starts so
   // replays and the next visit read from the local file (within the cache cap).
   useEffect(() => {
-    const subscription = player.addListener('playingChange', ({ isPlaying }) => {
+    const playingSub = player.addListener('playingChange', ({ isPlaying }) => {
+      setPlaying(isPlaying);
       if (isPlaying) cacheInBackground();
     });
-    return () => subscription.remove();
+    const endedSub = player.addListener('playToEnd', () => setPlaying(false));
+    return () => {
+      playingSub.remove();
+      endedSub.remove();
+    };
   }, [player, cacheInBackground]);
 
   return (
     <View style={[styles.videoBubble, size]}>
       <VideoView
+        ref={viewRef}
         player={player}
         style={styles.videoView}
         contentFit="contain"
@@ -447,7 +565,25 @@ function VideoBubble({ url, size }: { url: string; size: MediaSize }) {
         // TextureView supports the transforms used by an inverted FlatList on Android.
         surfaceType="textureView"
         fullscreenOptions={{ enable: true }}
+        onFullscreenExit={() => setPlaying(player.playing)}
       />
+      {!playing ? (
+        <Pressable
+          onPress={() => {
+            setPlaying(true);
+            player.play();
+            void viewRef.current?.enterFullscreen().catch((error) => {
+              console.warn('[chat] Video fullscreen failed:', error);
+            });
+          }}
+          style={styles.videoPlayButton}
+          accessibilityRole="button"
+          accessibilityLabel="Play video"
+          hitSlop={8}
+        >
+          <Ionicons name="play" size={30} color="#FFFFFF" />
+        </Pressable>
+      ) : null}
       {cached ? (
         <View style={styles.videoCachedBadge} pointerEvents="none">
           <Ionicons name="cloud-done-outline" size={12} color={colors.textOnPrimary} />
@@ -479,27 +615,46 @@ const styles = createThemedStyles(() => ({
   bubble: {
     borderRadius: radius.lg,
     paddingHorizontal: 12,
+    paddingRight: 28,
     paddingVertical: 8,
   },
-  bubbleWithMedia: {
-    paddingHorizontal: 4,
-    paddingVertical: 4,
-    borderRadius: radius.lg,
+  tapDetails: {
+    width: '100%',
   },
+  bubbleWithMedia: {
+    paddingHorizontal: 0,
+    paddingRight: 0,
+    paddingVertical: 0,
+    borderRadius: radius.md,
+    backgroundColor: 'transparent',
+    borderWidth: 0,
+  },
+  moreButton: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    width: 24,
+    height: 24,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(0, 0, 0, 0.42)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 3,
+  },
+  moreButtonPressed: { opacity: 0.65 },
   bubbleOwn: {
     backgroundColor: colors.ownBubble,
     borderBottomRightRadius: 6,
   },
   bubblePeer: {
     backgroundColor: colors.peerBubble,
-    borderWidth: 1,
-    borderColor: colors.border,
     borderBottomLeftRadius: 6,
   },
   bubbleText: {
     fontSize: 15,
     lineHeight: 21,
     color: colors.text,
+    maxFontSizeMultiplier: 1.15,
   },
   bubbleTextOwn: {
     color: colors.textOnPrimary,
@@ -519,11 +674,44 @@ const styles = createThemedStyles(() => ({
   bubbleCaption: {
     marginTop: 6,
     marginHorizontal: 8,
+    textShadowColor: 'rgba(0, 0, 0, 0.45)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
+  },
+  translatedBlock: {
+    marginTop: 8,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.16)',
+    gap: 3,
+  },
+  translatedBlockWithMedia: {
+    marginHorizontal: 8,
+  },
+  translatedHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  translatedLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+  translatedText: {
+    fontSize: 14,
+    lineHeight: 20,
+    maxFontSizeMultiplier: 1.15,
+    color: colors.text,
+    textShadowColor: 'rgba(0, 0, 0, 0.4)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
   },
   replyQuote: {
     borderRadius: radius.sm,
     borderLeftWidth: 3,
     paddingHorizontal: 8,
+    paddingRight: 26,
     paddingVertical: 6,
     marginBottom: 6,
     maxWidth: '100%',
@@ -602,10 +790,7 @@ const styles = createThemedStyles(() => ({
   imageBubble: {
     borderRadius: radius.md,
     overflow: 'hidden',
-    backgroundColor: colors.primarySoft,
-  },
-  imagePressed: {
-    opacity: 0.88,
+    backgroundColor: 'transparent',
   },
   imagePlaceholder: {
     alignItems: 'center',
@@ -623,15 +808,34 @@ const styles = createThemedStyles(() => ({
     fontSize: 13,
     fontWeight: '600',
     color: colors.primaryText,
+    textShadowColor: 'rgba(0, 0, 0, 0.6)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
+  },
+  imageTapTarget: {
+    width: '100%',
+    height: '100%',
   },
   videoBubble: {
     borderRadius: radius.md,
     overflow: 'hidden',
-    backgroundColor: colors.surface,
+    backgroundColor: 'transparent',
   },
   videoView: {
     width: '100%',
     height: '100%',
+  },
+  videoPlayButton: {
+    position: 'absolute',
+    alignSelf: 'center',
+    top: '50%',
+    marginTop: -27,
+    width: 54,
+    height: 54,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   videoCachedBadge: {
     position: 'absolute',

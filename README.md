@@ -5,7 +5,7 @@
 **A private, real-time 1-on-1 chat & calling app — WhatsApp-style experience, 100% free-tier stack.**
 
 [![Latest Release](https://img.shields.io/github/v/release/amiitdev/varta?label=latest%20release&color=6EE7B7&style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
-[![Version](https://img.shields.io/badge/app%20version-1.2.6%20%28code%2010%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
+[![Version](https://img.shields.io/badge/app%20version-1.3.4%20%28code%2015%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
 [![Expo](https://img.shields.io/badge/Expo-~58.1.5-000000?logo=expo&style=for-the-badge)](https://expo.dev)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88.2-61DAFB?logo=react&style=for-the-badge)](https://reactnative.dev)
 [![Supabase](https://img.shields.io/badge/Supabase-Auth%20%2B%20Postgres%20%2B%20Realtime-3ECF8E?logo=supabase&style=for-the-badge)](https://supabase.com)
@@ -21,14 +21,14 @@
 
 ## ⬇️ Download — Latest Release
 
-**`v1.2.6` (versionCode 10)** is the latest released version.
+**`v1.3.4` (versionCode 15)** is the latest released version.
 
 | | |
 | --- | --- |
-| **Release notes & APK** | [**Download varta-v1.2.6.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
+| **Release notes & APK** | [**Download varta-v1.3.4.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
 | **Package** | `com.varta.chat` · Android 7.0+ (API 24+) |
 | **Signing** | `CN=Expo Chat` · SHA-256 `75fa269cb67068d3cf24a69afe3ac0cab72375caf7f9e113cc2a94cae6a01ad0` |
-| **Install from laptop** | `adb install -r varta-v1.2.6.apk` |
+| **Install from laptop** | `adb install -r varta-v1.3.4.apk` |
 
 > Keep the same release key for future updates (`android/keystore.properties` + `android/app/expo-chat-release.keystore`, both gitignored).
 
@@ -38,15 +38,18 @@
 
 ### 💬 Real-time 1-on-1 conversations
 - Instant messaging over **Supabase Realtime** (`postgres_changes`) with pagination (50 messages/page) and ID-based deduplication so optimistic sends, HTTP responses, and realtime events never duplicate.
-- **WhatsApp-style bubble interactions:** long-press a message for a floating emoji reaction bar (👍 ❤️ 😂 😮 😢 🙏), **Reply** with quoted previews and tap-to-jump, **Edit** your own text within 15 minutes (*Edited* tag), **Delete for Me** (local) and **Delete for Everyone** (soft-delete, synced live).
+- **WhatsApp-style bubble interactions:** tap a message (or its timestamp/caption) or its **⋮ three-dot button** for **Message info** (sender, exact date & time, status, attachment, edits) plus **Pin**, **Star**, **Copy**, **Translate**, quick reactions, **Reply**, **Edit** (own, within 15 minutes), **Delete for Me** and **Delete for Everyone**. Both delete options ask **"Are you sure?"** before deleting. Long-press opens the floating emoji reaction bar.
+- **Date separators & search:** WhatsApp-style `TODAY` / `YESTERDAY` / `28 DECEMBER 2026` pills between days, short day+month beside older message times, and an in-chat **search** bar (magnifying glass) that searches the full conversation with highlighted matches, result count, next/previous navigation and tap-to-jump that scrolls directly to the matched message.
+- **Pinned & starred messages:** pinned banner at the top of the chat, tap-to-jump, plus **Pinned messages** and **Starred messages** lists in the chat header ⋮ menu (per-user, synced via account metadata).
+- **Translate:** auto-detects the source language and translates into any of 100+ languages (defaults to device language), with a language picker and an optional **Auto-translate messages** switch that shows inline translations under incoming messages.
 - **Delivery ticks:** single grey ✓ (sent / offline), double grey ✓✓ (delivered), double blue ✓✓ (read) with a blue-ticks privacy toggle.
-- **Typing… / Online** status via Realtime Broadcast + Presence — **zero database writes**.
+- **Typing… / Online / Last seen** status: Realtime Presence + a throttled `last_seen_at` heartbeat, with a **Hide last seen** privacy toggle (server-enforced via `profile_directory`).
 - **Clear chat** hides old messages for you only and resets the conversation feed, so the next message starts a **fresh chat from the top** (stale offline outbox entries are discarded too).
 
 ### 📷 Rich media sharing
 - Send **photos and videos** directly from the device to Cloudinary (unsigned upload with live progress bar).
 - On-device validation & compression: images ≤ 10 MB resized to 1080 px, JPEG q0.7; videos ≤ 60 s / ≤ 50 MB.
-- Cached remote media (`expo-file-system` with size/age eviction), full-screen image lightbox, and an inline `expo-video` player with native controls + PiP.
+- Cached remote media (`expo-file-system` with size/age eviction), full-screen **pinch/double-tap zoomable** photo viewer, and an inline `expo-video` player with native controls + PiP (tap the play button to open the video in **fullscreen**; tap its ⋮ button, timestamp/caption or long-press for message info and actions).
 
 ### 📞 Voice & video calling
 - Phone / camera buttons in every chat header launch a **global incoming-call card** with caller avatar, repeating vibration, Accept and Decline.
@@ -57,7 +60,7 @@
 - **⋮ three-dot menu** in the chat header and on every Chats row → **Block / Unblock**, **View contact**, **Clear chat**.
 - Blocking is **mutual and server-enforced (RLS)**: blocked pairs cannot message or call each other in either direction; blocked chats and profile photos are hidden; **no notifications** are delivered for blocked contacts; a blocked sender's messages remain at **one grey tick**.
 - Manage blocked people anytime in **Settings → Privacy → Blocked contacts**.
-- **Avatar visibility** (everyone, nobody, or per-person exceptions), **Hide my email**, and **Blue ticks** toggle — enforced server-side via `profile_directory` and `get_visible_avatars()`.
+- **Avatar visibility** (everyone, nobody, or per-person exceptions), **Hide my email**, **Blue ticks**, and **Hide last seen** toggles — enforced server-side via `profile_directory` and `get_visible_avatars()`.
 - **Settings → Privacy → Blocked contacts** also works before the SQL migration is applied via an on-device fallback.
 
 ### 🔔 Notifications — recipient only
@@ -164,6 +167,7 @@ EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET=chat_unsigned
 | 5 | [`supabase_delivery_migration.sql`](./supabase_delivery_migration.sql) | `mark_all_messages_delivered()` (WhatsApp-style auto-delivery) |
 | 6 | [`supabase_blocks_migration.sql`](./supabase_blocks_migration.sql) | `blocks`, `is_blocked_between()`, server-enforced message/call/avatar/delivery/notification block rules |
 | 7 | [`supabase_admin_migration.sql`](./supabase_admin_migration.sql) | `app_admins`, `is_admin()`, `admin_audit_log` |
+| 8 | [`supabase_last_seen_migration.sql`](./supabase_last_seen_migration.sql) | `profiles.last_seen_at`, `hide_last_seen`, `update_last_seen()` RPC, last-seen redaction in `profile_directory` |
 | — | [`supabase_optional_cloudinary_cleanup.sql`](./supabase_optional_cloudinary_cleanup.sql) | *Optional:* replace row-only purge with Cloudinary asset cleanup via `pg_cron` + `pg_net` |
 
 ### 2. Edge Functions
@@ -237,6 +241,6 @@ Bump `"version"` in `app.json`, `"versionCode"` in `app.json` **and** `android/a
 
 <div align="center">
 
-**Varta** · Built with Expo, Supabase, LiveKit & Cloudinary · [**Latest release v1.2.6**](https://github.com/amiitdev/varta/releases/latest)
+**Varta** · Built with Expo, Supabase, LiveKit & Cloudinary · [**Latest release v1.3.4**](https://github.com/amiitdev/varta/releases/latest)
 
 </div>

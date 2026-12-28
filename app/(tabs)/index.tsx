@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, Text, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, AppState, FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -10,7 +10,7 @@ import { showAlert, confirmAction } from '../../lib/alert';
 import { blockPeer, fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
 import { clearChatForPeer, readChatPrefs, isMessageHiddenForMe } from '../../lib/chatPrefs';
 import { markMessagesDelivered } from '../../lib/chatService';
-import { formatListTime, messagePreview, profileDisplayName } from '../../lib/format';
+import { formatLastSeen, formatListTime, messagePreview, profileDisplayName } from '../../lib/format';
 import { visibleAvatarUri } from '../../lib/privacy';
 import { withProfileSource } from '../../lib/profiles';
 import { useResponsiveLayout } from '../../lib/layout';
@@ -30,6 +30,7 @@ export default function UsersScreen() {
   const [currentProfile, setCurrentProfile] = useState<Profile | null>(null);
   const [viewingProfile, setViewingProfile] = useState<Profile | null>(null);
   const [users, setUsers] = useState<ChatUser[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,7 +99,32 @@ export default function UsersScreen() {
     } finally { setLoading(false); setRefreshing(false); }
   }, []);
 
-  useFocusEffect(useCallback(() => { void load(!hasLoadedRef.current); }, [load]));
+  useFocusEffect(
+    useCallback(() => {
+      void load(!hasLoadedRef.current);
+      // Keep last-seen labels fresh while the chats list is in the foreground.
+      const timer = setInterval(() => {
+        if (AppState.currentState !== 'active' || !currentUserId) return;
+        void withProfileSource((table) =>
+          supabase.from(table).select('id, last_seen_at, hide_last_seen').neq('id', currentUserId),
+        ).then(({ data, error }) => {
+          if (error || !data) return;
+          const byId = new Map(
+            (data as Array<Pick<Profile, 'id' | 'last_seen_at' | 'hide_last_seen'>>).map((row) => [row.id, row]),
+          );
+          setUsers((prev) =>
+            prev.map((user) => {
+              const fresh = byId.get(user.id);
+              return fresh
+                ? { ...user, last_seen_at: fresh.last_seen_at, hide_last_seen: fresh.hide_last_seen }
+                : user;
+            }),
+          );
+        });
+      }, 60_000);
+      return () => clearInterval(timer);
+    }, [load, currentUserId]),
+  );
 
   useFocusEffect(useCallback(() => {
     if (!currentUserId) return;
@@ -280,17 +306,41 @@ export default function UsersScreen() {
     : [];
 
   const myName = currentProfile ? profileDisplayName(currentProfile) : 'You';
+  const visibleUsers = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return users;
+    return users.filter((user) =>
+      profileDisplayName(user).toLowerCase().includes(query) ||
+      messagePreview(user.lastMessage).toLowerCase().includes(query),
+    );
+  }, [users, searchQuery]);
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
-      <View style={[styles.header, { paddingHorizontal: horizontalPadding + 4 }]}>
-        <View style={styles.headerText}>
-          <Text style={styles.title}>Chats</Text>
-          <Text style={styles.subtitle} numberOfLines={1}>Signed in as {myName}</Text>
-        </View>
+      <View style={[styles.header, { paddingHorizontal: horizontalPadding }]}>
+        <Text style={styles.title} maxFontSizeMultiplier={1.1}>Chats</Text>
         <Pressable style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]} onPress={() => router.push('/(tabs)/settings')} accessibilityRole="button" accessibilityLabel="Open settings and profile" hitSlop={8}>
-          <Avatar name={myName} uri={currentProfile?.avatar_url} size={44} />
+          <Avatar name={myName} uri={currentProfile?.avatar_url} size={38} />
         </Pressable>
+      </View>
+      <View style={[styles.searchWrap, { marginHorizontal: horizontalPadding }]}>
+        <Ionicons name="search-outline" size={19} color={colors.textMuted} />
+        <TextInput
+          style={styles.searchInput}
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          placeholder="Search chats"
+          placeholderTextColor={colors.textMuted}
+          maxFontSizeMultiplier={1.1}
+          returnKeyType="search"
+          autoCorrect={false}
+          accessibilityLabel="Search chats"
+        />
+        {searchQuery.length > 0 ? (
+          <Pressable onPress={() => setSearchQuery('')} hitSlop={8} accessibilityRole="button" accessibilityLabel="Clear search">
+            <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+          </Pressable>
+        ) : null}
       </View>
       {error ? (
         <View style={[styles.errorBanner, { marginHorizontal: horizontalPadding }]}>
@@ -306,9 +356,9 @@ export default function UsersScreen() {
         </View>
       ) : (
         <FlatList
-          data={users}
+          data={visibleUsers}
           keyExtractor={(item) => item.id}
-          contentContainerStyle={[users.length === 0 ? styles.emptyListContent : styles.listContent, { paddingHorizontal: users.length === 0 ? Math.max(28, horizontalPadding * 2) : horizontalPadding }]}
+          contentContainerStyle={[visibleUsers.length === 0 ? styles.emptyListContent : styles.listContent, { paddingHorizontal: visibleUsers.length === 0 ? Math.max(28, horizontalPadding * 2) : horizontalPadding }]}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} tintColor={colors.primaryText} colors={[colors.primaryText]} progressBackgroundColor={colors.surfaceRaised} />}
           renderItem={({ item }) => {
             const name = profileDisplayName(item);
@@ -321,19 +371,23 @@ export default function UsersScreen() {
                 <Avatar
                   name={name}
                   uri={visibleAvatarUri(currentUserId, item)}
-                  size={46}
+                  size={52}
                   onPress={() => setViewingProfile(item)}
                 />
                 <View style={styles.rowBody}>
                   <View style={styles.rowTop}>
-                    <Text style={styles.name} numberOfLines={1}>{name}</Text>
-                    {item.lastMessage ? <Text style={styles.time}>{formatListTime(item.lastMessage.created_at)}</Text> : null}
+                    <Text style={styles.name} numberOfLines={1} maxFontSizeMultiplier={1.2}>{name}</Text>
+                    {item.lastMessage ? <Text style={styles.time} maxFontSizeMultiplier={1.1}>{formatListTime(item.lastMessage.created_at)}</Text> : null}
                   </View>
                   <View style={styles.rowBottom}>
                     {isPeerTyping ? (
-                      <Text style={styles.previewTyping} numberOfLines={1}>typing…</Text>
+                      <Text style={styles.previewTyping} numberOfLines={1} maxFontSizeMultiplier={1.1}>typing…</Text>
+                    ) : item.lastMessage ? (
+                      <Text style={styles.preview} numberOfLines={1} maxFontSizeMultiplier={1.1}>{showMediaIcon ? messagePreview(item.lastMessage).replace(/^\S+\s/, '') : preview}</Text>
                     ) : (
-                      <Text style={styles.preview} numberOfLines={1}>{showMediaIcon ? messagePreview(item.lastMessage).replace(/^\S+\s/, '') : preview}</Text>
+                      <Text style={styles.preview} numberOfLines={1} maxFontSizeMultiplier={1.1}>
+                        {formatLastSeen(item.last_seen_at, item.hide_last_seen === true)}
+                      </Text>
                     )}
                   </View>
                 </View>
@@ -369,29 +423,45 @@ export default function UsersScreen() {
 
 const styles = createThemedStyles(() => ({
   safeArea: { flex: 1, backgroundColor: colors.background },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 8, paddingBottom: 14, gap: 12 },
-  headerText: { flex: 1 },
-  title: { fontSize: 28, fontWeight: '800', color: colors.text, letterSpacing: -0.5 },
-  subtitle: { marginTop: 2, fontSize: 13, color: colors.textMuted },
-  profileButton: { borderRadius: radius.pill, borderWidth: 2, borderColor: colors.border, padding: 2, backgroundColor: colors.surface },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 10, paddingBottom: 12, gap: 12 },
+  title: { fontSize: 24, fontWeight: '800', color: colors.text, letterSpacing: -0.5 },
+  profileButton: { borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
   pressed: { opacity: 0.7 },
+  searchWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    height: 46,
+    paddingHorizontal: 14,
+    marginBottom: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+  },
+  searchInput: { flex: 1, fontSize: 15, color: colors.text, paddingVertical: 0 },
   errorBanner: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10, padding: 12, borderRadius: radius.md, backgroundColor: colors.dangerSoft, borderWidth: 1, borderColor: 'rgba(248,113,113,0.25)' },
   errorText: { flex: 1, fontSize: 13, color: colors.danger },
   retryText: { fontSize: 13, fontWeight: '700', color: colors.danger },
-  listContent: { paddingBottom: 24, gap: 8 },
+  listContent: { paddingBottom: 24 },
   emptyListContent: { flexGrow: 1, justifyContent: 'center' },
   centerState: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 48, paddingHorizontal: 16, gap: 12 },
   centerStateText: { fontSize: 14, lineHeight: 20, color: colors.textMuted, textAlign: 'center' },
   emptyIcon: { width: 72, height: 72, borderRadius: 24, backgroundColor: colors.primarySoft, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center' },
   emptyTitle: { fontSize: 18, fontWeight: '700', color: colors.text },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, borderRadius: radius.lg, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    paddingVertical: 13,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
   rowPressed: { backgroundColor: colors.primarySoft },
-  rowBody: { flex: 1, gap: 4 },
+  rowBody: { flex: 1, gap: 5 },
   rowTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   name: { flex: 1, fontSize: 16, fontWeight: '700', color: colors.text },
   time: { fontSize: 12, color: colors.textMuted },
   rowBottom: { flexDirection: 'row', alignItems: 'center' },
   preview: { flex: 1, fontSize: 13.5, color: colors.textMuted },
   previewTyping: { flex: 1, fontSize: 13.5, fontWeight: '700', color: colors.primaryText },
-  deleteButton: { width: 34, height: 34, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
+  deleteButton: { width: 32, height: 32, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
 }));

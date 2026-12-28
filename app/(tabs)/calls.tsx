@@ -4,6 +4,7 @@ import {
   Pressable,
   RefreshControl,
   SectionList,
+  StyleSheet,
   Text,
   View,
 } from 'react-native';
@@ -248,13 +249,13 @@ export default function CallsScreen() {
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
-      <View style={[styles.header, { paddingHorizontal: horizontalPadding + 4 }]}>
+      <View style={[styles.header, { paddingHorizontal: horizontalPadding }]}>
         <View style={styles.headerText}>
-          <Text style={styles.title}>Calls</Text>
-          <Text style={styles.subtitle}>Voice & video call history</Text>
+          <Text style={styles.title} maxFontSizeMultiplier={1.1}>Calls</Text>
+          <Text style={styles.subtitle} maxFontSizeMultiplier={1.1}>Voice & video call history</Text>
         </View>
         <View style={styles.headerIcon}>
-          <Ionicons name="time-outline" size={22} color={colors.primaryText} />
+          <Ionicons name="time-outline" size={22} color={colors.textMuted} />
         </View>
       </View>
 
@@ -341,13 +342,14 @@ export default function CallsScreen() {
                 <Avatar
                   name={name}
                   uri={visibleAvatarUri(me, item.peer ?? { id: '' })}
-                  size={46}
+                  size={52}
                   onPress={() => setViewingProfile(item.peer)}
                 />
                 <View style={styles.rowBody}>
                   <Text
                     style={[styles.name, isMissed && styles.nameMissed]}
                     numberOfLines={1}
+                    maxFontSizeMultiplier={1.2}
                   >
                     {name}
                   </Text>
@@ -360,6 +362,7 @@ export default function CallsScreen() {
                     <Text
                       style={[styles.meta, isMissed && styles.metaMissed]}
                       numberOfLines={1}
+                      maxFontSizeMultiplier={1.1}
                     >
                       {callStatusLabel(item.call, me ?? '')}
                       {' · '}
@@ -368,7 +371,7 @@ export default function CallsScreen() {
                   </View>
                 </View>
                 <View style={styles.rowRight}>
-                  <Text style={styles.time}>{formatListTime(item.call.created_at)}</Text>
+                  <Text style={styles.time} maxFontSizeMultiplier={1.1}>{formatListTime(item.call.created_at)}</Text>
                   <View style={styles.callBackButton}>
                     {isStarting ? (
                       <ActivityIndicator size="small" color={colors.primaryText} />
@@ -420,15 +423,12 @@ const styles = createThemedStyles(() => ({
     gap: 12,
   },
   headerText: { flex: 1 },
-  title: { fontSize: 28, fontWeight: '800', color: colors.text, letterSpacing: -0.5 },
+  title: { fontSize: 24, fontWeight: '800', color: colors.text, letterSpacing: -0.5 },
   subtitle: { marginTop: 2, fontSize: 13, color: colors.textMuted },
   headerIcon: {
-    width: 44,
-    height: 44,
+    width: 38,
+    height: 38,
     borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -513,16 +513,13 @@ const styles = createThemedStyles(() => ({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    padding: 13,
-    marginBottom: 8,
-    borderRadius: radius.lg,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
+    gap: 14,
+    paddingVertical: 13,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
   },
   rowPressed: { backgroundColor: colors.primarySoft },
-  rowBody: { flex: 1, gap: 4 },
+  rowBody: { flex: 1, gap: 5 },
   name: { fontSize: 15.5, fontWeight: '700', color: colors.text },
   nameMissed: { color: colors.danger },
   rowMetaLine: { flexDirection: 'row', alignItems: 'center', gap: 4 },
