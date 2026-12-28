@@ -50,6 +50,7 @@ import {
 } from '../../lib/chatPrefs';
 import { showToast } from '../../lib/toast';
 import { showAlert, confirmAction } from '../../lib/alert';
+import { forceLocalSignOut, isAccountRemovedError } from '../../lib/accountSession';
 import { useCall } from '../../lib/CallContext';
 import type { CallKind } from '../../lib/calls';
 import { Avatar } from '../../components/Avatar';
@@ -434,6 +435,10 @@ export default function ChatScreen() {
         }
       }
     } catch (error) {
+      if (isAccountRemovedError(error)) {
+        await forceLocalSignOut();
+        return;
+      }
       console.warn('[chat] Could not load chat request state:', error);
     } finally {
       setRequestLoading(false);

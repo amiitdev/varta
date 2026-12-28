@@ -5,7 +5,7 @@
 **A private, real-time 1-on-1 chat & calling app — WhatsApp-style experience, 100% free-tier stack.**
 
 [![Latest Release](https://img.shields.io/github/v/release/amiitdev/varta?label=latest%20release&color=6EE7B7&style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
-[![Version](https://img.shields.io/badge/app%20version-1.5.0%20%28code%2023%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
+[![Version](https://img.shields.io/badge/app%20version-1.5.1%20%28code%2024%29-111827?style=for-the-badge)](https://github.com/amiitdev/varta/releases/latest)
 [![Expo](https://img.shields.io/badge/Expo-~58.1.5-000000?logo=expo&style=for-the-badge)](https://expo.dev)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88.2-61DAFB?logo=react&style=for-the-badge)](https://reactnative.dev)
 [![Supabase](https://img.shields.io/badge/Supabase-Auth%20%2B%20Postgres%20%2B%20Realtime-3ECF8E?logo=supabase&style=for-the-badge)](https://supabase.com)
@@ -21,14 +21,14 @@
 
 ## ⬇️ Download — Latest Release
 
-**`v1.5.0` (versionCode 23)** is the latest released version.
+**`v1.5.1` (versionCode 24)** is the latest released version.
 
 | | |
 | --- | --- |
-| **Release notes & APK** | [**Download varta-v1.5.0.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
+| **Release notes & APK** | [**Download varta-v1.5.1.apk**](https://github.com/amiitdev/varta/releases/latest) · [All releases](https://github.com/amiitdev/varta/releases) |
 | **Package** | `com.varta.chat` · Android 7.0+ (API 24+) |
 | **Signing** | `CN=Expo Chat` · SHA-256 `75fa269cb67068d3cf24a69afe3ac0cab72375caf7f9e113cc2a94cae6a01ad0` |
-| **Install from laptop** | `adb install -r varta-v1.5.0.apk` |
+| **Install from laptop** | `adb install -r varta-v1.5.1.apk` |
 
 > Keep the same release key for future updates (`android/keystore.properties` + `android/app/expo-chat-release.keystore`, both gitignored).
 
@@ -242,6 +242,7 @@ Bump `"version"` in `app.json`, `"versionCode"` in `app.json` **and** `android/a
 | No native notification on Android | Grant `POST_NOTIFICATIONS`, keep the foreground service enabled in Settings → Notifications, and check the recipient isn't blocked. |
 | "WebRTC native module not found" / call says "not configured" | Calling needs a standalone APK (not Expo Go) plus LiveKit secrets. |
 | "Admin panel" missing / 403 | Run `supabase_admin_migration.sql`, deploy `admin-users`, and add your user to `public.app_admins`. |
+| Deleted or banned account still appears signed in | The app checks `auth.getUser()` against Supabase Auth on launch, token refresh, foreground, and every 45 s, then clears the stale local session and returns to Login. |
 | Cloudinary "Upload preset not found" | Check cloud name + preset name in `.env`, verify the preset is **Unsigned**, restart Expo with `-c`. |
 | Old cached images fail to load | Startup cleanup expires cache files after 14 days; bubbles retry automatically. |
 

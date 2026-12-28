@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Linking, Platform, View } from 'react-native';
+import { ActivityIndicator, AppState, Linking, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -7,6 +7,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Notifications from 'expo-notifications';
 import type { Session } from '@supabase/supabase-js';
 
+import { consumeAccountRemovedNotice, verifyAccountActiveOnce } from '../lib/accountSession';
 import { fetchMyBlockedIds, isKnownBlocked } from '../lib/blocks';
 import { extractInviteCode } from '../lib/chatRequests';
 import { cleanupMediaCache } from '../lib/mediaCache';
@@ -24,6 +25,7 @@ import { stopNativeNotifications, syncNativeNotifications } from '../lib/nativeN
 import { adoptNativeSession, supabase } from '../lib/supabase';
 import { usePasswordRecoveryInProgress } from '../lib/passwordRecovery';
 import { useIncomingDeliverySync } from '../lib/deliverySync';
+import { showToast } from '../lib/toast';
 import { colors, createThemedStyles } from '../lib/theme';
 import { ThemeProvider, useTheme } from '../lib/ThemeContext';
 import * as SystemUI from 'expo-system-ui';
@@ -63,7 +65,13 @@ function AppShell() {
       try {
         await adoptNativeSession();
         const { data } = await supabase.auth.getSession();
-        if (mounted) setSession(data.session);
+        if (data.session) {
+          await verifyAccountActiveOnce();
+          const { data: fresh } = await supabase.auth.getSession();
+          if (mounted) setSession(fresh.session);
+        } else if (mounted) {
+          setSession(null);
+        }
       } catch {
         // Fall back to the JS-persisted session.
       } finally {
@@ -85,6 +93,27 @@ function AppShell() {
       authListener.subscription.unsubscribe();
     };
   }, []);
+
+  // Keep account validity in sync with Supabase Auth. An admin deleting or
+  // banning a user does not revoke their already-signed JWT, so poll getUser()
+  // on sign-in, token refresh, app foreground, and periodically while active.
+  useEffect(() => {
+    const userId = session?.user.id;
+    if (!userId) return;
+
+    void verifyAccountActiveOnce();
+    const interval = setInterval(() => {
+      if (AppState.currentState === 'active') void verifyAccountActiveOnce();
+    }, 45_000);
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void verifyAccountActiveOnce();
+    });
+
+    return () => {
+      clearInterval(interval);
+      appStateSub.remove();
+    };
+  }, [session?.user.id, session?.access_token]);
 
   // Capture `varta://invite/<code>` deep links so they survive the login flow.
   useEffect(() => {
@@ -189,6 +218,8 @@ function AppShell() {
     const onRootOrIndex = segments.length === 0 || firstSegment === 'index';
 
     if (!session && !inAuthGroup) {
+      const notice = consumeAccountRemovedNotice();
+      if (notice) showToast(notice, 'error', 'Account unavailable');
       router.replace('/(auth)/login');
     } else if (session && pendingInviteCode) {
       const code = pendingInviteCode;

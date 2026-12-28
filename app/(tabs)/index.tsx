@@ -6,6 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Avatar } from '../../components/Avatar';
 import { ChatOptionsSheet, type ChatOptionItem } from '../../components/ChatOptionsSheet';
 import { showAlert, confirmAction } from '../../lib/alert';
+import { forceLocalSignOut, isAccountRemovedError } from '../../lib/accountSession';
 import { blockPeer, fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
 import {
   extractInviteCode,
@@ -122,6 +123,10 @@ export default function UsersScreen() {
         }
       }
     } catch (unexpected) {
+      if (isAccountRemovedError(unexpected)) {
+        await forceLocalSignOut();
+        return;
+      }
       setError(unexpected instanceof Error ? unexpected.message : 'Failed to load chats.');
     } finally { setLoading(false); setRefreshing(false); }
   }, []);

@@ -21,6 +21,7 @@ import * as Clipboard from 'expo-clipboard';
 import Constants from 'expo-constants';
 
 import { showAlert, confirmAction } from '../../lib/alert';
+import { forceLocalSignOut, isAccountRemovedError } from '../../lib/accountSession';
 import { fetchMyBlockedIds, unblockPeer } from '../../lib/blocks';
 import { getMyInviteCode, inviteLinkFromCode, regenerateInviteCode } from '../../lib/chatRequests';
 import { showToast } from '../../lib/toast';
@@ -130,10 +131,22 @@ export default function SettingsScreen() {
     setNotifFeedback(null);
 
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      const user = session?.user;
+      // getUser() validates the JWT with Supabase Auth; if an admin deleted or
+      // banned this account, the local session is stale and must be cleared.
+      const { data: authData, error: authError } = await supabase.auth.getUser();
+      let user = authData.user ?? null;
+      if (authError) {
+        if (isAccountRemovedError(authError) || authError.status === 401) {
+          await forceLocalSignOut();
+          setLoadError('Your account was deleted or disabled. Signing you out…');
+          return;
+        }
+        // Offline / transient error: keep using the locally persisted session.
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        user = session?.user ?? null;
+      }
       if (!user) {
         setLoadError('You are not signed in.');
         return;
@@ -186,9 +199,14 @@ export default function SettingsScreen() {
       setInviteCode(row.invite_code ?? (await getMyInviteCode().catch(() => null)));
       hasLoadedRef.current = true;
     } catch (unexpected) {
-      setLoadError(
-        unexpected instanceof Error ? unexpected.message : 'Failed to load your profile.',
-      );
+      if (isAccountRemovedError(unexpected)) {
+        await forceLocalSignOut();
+        setLoadError('Your account was deleted or disabled. Signing you out…');
+      } else {
+        setLoadError(
+          unexpected instanceof Error ? unexpected.message : 'Failed to load your profile.',
+        );
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -648,7 +666,8 @@ export default function SettingsScreen() {
       onConfirm: () => {
         void supabase.auth.signOut().then(({ error: signOutError }) => {
           if (signOutError) {
-            showAlert('Log out failed', signOutError.message);
+            // Deleted/banned accounts cannot revoke tokens server-side.
+            void forceLocalSignOut('You have been logged out.');
           }
         });
       },
@@ -774,6 +793,13 @@ export default function SettingsScreen() {
                   accessibilityRole="button"
                 >
                   <Text style={styles.primaryButtonText}>Try again</Text>
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+                  onPress={confirmLogout}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.secondaryButtonText}>Log out</Text>
                 </Pressable>
               </View>
             ) : (
